@@ -290,6 +290,12 @@ increase(remnanode_cgroup_memory_events_total[15m])
 
 See [the local relay memory experiments](scripts/relay-memory/) for the synthetic workloads and profiling tools.
 
+## Transparent huge pages for Xray (Linux, opt-in)
+
+Set `XRAY_DISABLE_THP=true` or Helm `node.disableXrayTHP=true` to ask the bundled Go runtime to disable transparent huge pages for the Xray heap. Restart the node after changing the setting. On every `xray run` launch the supervisor replaces any inherited `disablethp` entries in `GODEBUG` with a single `disablethp=1` and preserves other options. The node's own runtime, the host THP policy and the panel's Xray JSON stay unchanged. With the default `false` or an unset variable, Xray inherits `GODEBUG` unchanged.
+
+The effect depends on the Linux kernel, THP policy and the Go version used to build the selected Xray core. A custom core may ignore this option. The local relay tests did not establish a consistent reduction in RSS. Compare working set, CPU, throughput and errors under equivalent load before enabling it broadly.
+
 ## Adaptive CPU Throttling
 
 When enabled, the controller samples CPU every second. After three high samples it sets a shared limit at 90% of the measured user traffic, then reduces it by 10% every three seconds of sustained overload. At low CPU, sustained demand raises the limit by 10% every three seconds. Five fresh samples below 80% utilization with no waiting traffic release it. The dispatcher publishes both directions and queue occupancy in `<control file>.traffic`. Managed connections use paced userspace copying even before the first limit. With the feature disabled Xray retains its normal copying path. Deploy the bundled Xray together with the Go node for connection fairness and live traffic feedback. The node enables adaptive limiting only for cores advertising the V2 control-file protocol. Selecting a legacy core clears the adaptive limit.

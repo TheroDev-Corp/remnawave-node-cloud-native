@@ -34,11 +34,12 @@ type Config struct {
 	DisableInstanceLock bool
 
 	// Go-only.
-	XrayBinary  string // default /usr/local/bin/rw-core, like the TS node
-	MetricsPort int    // METRICS_PORT: plain-HTTP Prometheus /metrics; 0 = off
-	Debug       bool   // NODE_ENV=development
-	PodName     string // POD_NAME → HOSTNAME → os.Hostname()
-	PodNS       string
+	XrayBinary     string // default /usr/local/bin/rw-core, like the TS node
+	DisableXrayTHP bool
+	MetricsPort    int    // METRICS_PORT: plain-HTTP Prometheus /metrics; 0 = off
+	Debug          bool   // NODE_ENV=development
+	PodName        string // POD_NAME → HOSTNAME → os.Hostname()
+	PodNS          string
 
 	// Adaptive CPU-based speed throttling (opt-in).
 	CPUThrottleEnabled     bool
@@ -129,6 +130,7 @@ func Load(env Lookup) (*Config, error) {
 		}
 	}
 	c.XrayBinary = orDefault(str("XRAY_BINARY", ""), DefaultXrayBinary)
+	c.DisableXrayTHP = boolean("XRAY_DISABLE_THP", "false")
 	c.Debug = str("NODE_ENV", "") == "development"
 	c.PodName = str("POD_NAME", "")
 	if c.PodName == "" {

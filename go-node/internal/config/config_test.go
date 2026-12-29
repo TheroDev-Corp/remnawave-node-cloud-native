@@ -21,7 +21,7 @@ func TestDefaultsAndGeneratedInternals(t *testing.T) {
 		!strings.HasPrefix(c.XtlsAPISocketPath, "xtls-api-") || c.InternalSocketPath[6:] != c.XtlsAPISocketPath[9:] {
 		t.Fatalf("generated internals don't follow init-env.sh: %q %q %q", c.InternalRestToken, c.InternalSocketPath, c.XtlsAPISocketPath)
 	}
-	if c.PodName != "pod-a" || c.XrayBinary != "/usr/local/bin/rw-core" || c.MetricsPort != 0 {
+	if c.PodName != "pod-a" || c.XrayBinary != "/usr/local/bin/rw-core" || c.DisableXrayTHP || c.MetricsPort != 0 {
 		t.Fatalf("%+v", c)
 	}
 	if c.TrustedProxies != "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" {
@@ -42,6 +42,7 @@ func TestValidation(t *testing.T) {
 		{"no NODE_PORT", map[string]string{"SECRET_KEY": "x"}, "NODE_PORT"},
 		{"no SECRET_KEY", map[string]string{"NODE_PORT": "1"}, "SECRET_KEY"},
 		{"bad boolean", map[string]string{"NODE_PORT": "1", "SECRET_KEY": "x", "SNI_VERIFICATION": "yes"}, "SNI_VERIFICATION"},
+		{"bad THP flag", map[string]string{"NODE_PORT": "1", "SECRET_KEY": "x", "XRAY_DISABLE_THP": "1"}, "XRAY_DISABLE_THP"},
 		{"bad health port", map[string]string{"NODE_PORT": "1", "SECRET_KEY": "x", "HEALTH_PORT": "abc"}, "HEALTH_PORT"},
 		{"bad metrics port", map[string]string{"NODE_PORT": "1", "SECRET_KEY": "x", "METRICS_PORT": "70000"}, "METRICS_PORT"},
 	} {
@@ -55,15 +56,24 @@ func TestValidation(t *testing.T) {
 	}
 }
 
+func TestDisableXrayTHP(t *testing.T) {
+	for _, value := range []string{"", "false", "true"} {
+		c, err := Load(envOf(map[string]string{"NODE_PORT": "1", "SECRET_KEY": "x", "XRAY_DISABLE_THP": value}))
+		if err != nil || c.DisableXrayTHP != (value == "true") {
+			t.Errorf("XRAY_DISABLE_THP=%q: unexpected setting or error: %v", value, err)
+		}
+	}
+}
+
 func TestCPUThrottleConfig(t *testing.T) {
 	c, err := Load(envOf(map[string]string{
-		"NODE_PORT":                "2222",
-		"SECRET_KEY":               "x",
-		"CPU_THROTTLE_ENABLED":     "true",
-		"CPU_THROTTLE_HIGH_PCT":    "85",
-		"CPU_THROTTLE_LOW_PCT":     "60",
-		"CPU_THROTTLE_RATE_MBPS":   "100",
-		"CPU_THROTTLE_MIN_MBPS":    "20",
+		"NODE_PORT":                 "2222",
+		"SECRET_KEY":                "x",
+		"CPU_THROTTLE_ENABLED":      "true",
+		"CPU_THROTTLE_HIGH_PCT":     "85",
+		"CPU_THROTTLE_LOW_PCT":      "60",
+		"CPU_THROTTLE_RATE_MBPS":    "100",
+		"CPU_THROTTLE_MIN_MBPS":     "20",
 		"CPU_THROTTLE_CONTROL_FILE": "/var/run/rw-ratelimit",
 	}))
 	if err != nil {

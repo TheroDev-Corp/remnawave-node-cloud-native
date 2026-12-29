@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +20,7 @@ func xrayBinary(t *testing.T) string {
 	t.Helper()
 	bin := os.Getenv("XRAY_BINARY")
 	if bin == "" {
-		t.Skip("set XRAY_BINARY to an xray v26.10.21 binary to run the supervisor tests")
+		t.Skip("set XRAY_BINARY to run the supervisor tests against a real Xray")
 	}
 	return bin
 }
@@ -40,6 +42,87 @@ func apiConfig(port int) []byte {
 "inbounds":[{"tag":"REMNAWAVE_API_INBOUND","listen":"127.0.0.1","port":%d,"protocol":"tunnel"}],
 "outbounds":[{"protocol":"freedom"}],
 "routing":{"rules":[{"inboundTag":["REMNAWAVE_API_INBOUND"],"outboundTag":"REMNAWAVE_API"}]}}`, port)
+}
+
+func TestRunEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		env        []string
+		limit      string
+		disableTHP bool
+		want       []string
+	}{
+		{"default", []string{"GODEBUG=disablethp=0", "XRAY_RATELIMIT_FILE=old"}, "", false,
+			[]string{"GODEBUG=disablethp=0", "XRAY_RATELIMIT_FILE=old"}},
+		{"no GODEBUG", nil, "", true, []string{"GODEBUG=disablethp=1"}},
+		{"empty GODEBUG", []string{"GODEBUG="}, "", true, []string{"GODEBUG=disablethp=1"}},
+		{"already set", []string{"GODEBUG=disablethp=1"}, "", true, []string{"GODEBUG=disablethp=1"}},
+		{"THP only", []string{"XRAY_RATELIMIT_FILE=old", "GODEBUG=gctrace=0,disablethp=0"}, "", true,
+			[]string{"XRAY_RATELIMIT_FILE=old", "GODEBUG=gctrace=0,disablethp=1"}},
+		{"throttle only", []string{"GODEBUG=disablethp=0", "XRAY_RATELIMIT_FILE=old"}, "new", false,
+			[]string{"GODEBUG=disablethp=0", "XRAY_RATELIMIT_FILE_V2=new"}},
+		{"both", []string{"X=a=b", "GODEBUG=disablethp=1,otherdisablethp=0,disablethp=0", "GODEBUG=netdns=go",
+			"XRAY_RATELIMIT_FILE=old", "XRAY_RATELIMIT_FILE_V2=old"}, "new", true,
+			[]string{"X=a=b", "XRAY_RATELIMIT_FILE_V2=new", "GODEBUG=otherdisablethp=0,netdns=go,disablethp=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runEnv(tc.env, tc.limit, tc.disableTHP)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("runEnv = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestXrayDisableTHPOnRestart(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reading child environment requires Linux procfs")
+	}
+	p := NewProcess(xrayBinary(t), "", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer p.Stop()
+	port := freePort(t)
+	api, err := Dial(fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer api.Close()
+	limit := t.TempDir() + "/rate"
+	p.SetRatelimitFile(limit)
+	p.SetDisableTHP(true)
+	for _, tc := range []struct{ inherited, want string }{
+		{"disablethp=0,netdns=go", "netdns=go,disablethp=1"},
+		{"gctrace=0,disablethp=1,disablethp=0", "gctrace=0,disablethp=1"},
+	} {
+		t.Setenv("GODEBUG", tc.inherited)
+		if err := p.Start(apiConfig(port)); err != nil {
+			t.Fatal(err)
+		}
+		if err := WaitReady(t.Context(), api, p); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", p.Status().PID))
+		if os.IsPermission(err) {
+			t.Skip("child environment is restricted")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var debug, rate []string
+		for kv := range strings.SplitSeq(string(data), "\x00") {
+			if value, ok := strings.CutPrefix(kv, "GODEBUG="); ok {
+				debug = append(debug, value)
+			}
+			if value, ok := strings.CutPrefix(kv, "XRAY_RATELIMIT_FILE_V2="); ok {
+				rate = append(rate, value)
+			}
+		}
+		if !slices.Equal(debug, []string{tc.want}) || !slices.Equal(rate, []string{limit}) {
+			t.Fatalf("unexpected child GODEBUG=%q or rate file=%q", debug, rate)
+		}
+		if os.Getenv("GODEBUG") != tc.inherited {
+			t.Error("supervisor changed its own GODEBUG")
+		}
+	}
 }
 
 func TestStartReadyStop(t *testing.T) {
