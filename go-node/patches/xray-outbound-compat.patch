@@ -1,0 +1,382 @@
+diff --git a/infra/conf/http.go b/infra/conf/http.go
+index 32bf9a2..4e7d327 100644
+--- a/infra/conf/http.go
++++ b/infra/conf/http.go
+@@ -3,7 +3,6 @@ package conf
+ import (
+ 	"encoding/json"
+ 
+-	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/common/serial"
+ 	"github.com/xtls/xray-core/proxy/http"
+@@ -58,12 +57,21 @@ type HTTPClientConfig struct {
+ 	Password string            `json:"pass"`
+ 	Headers  map[string]string `json:"headers"`
+ 
+-	LegacyServers json.RawMessage `json:"servers"` // removed legacy nested format
++	LegacyServers json.RawMessage `json:"servers"`
+ }
+ 
+ func (v *HTTPClientConfig) Build() (proto.Message, error) {
+-	if v.LegacyServers != nil {
+-		return nil, errors.PrintRemovedFeatureError(`HTTP outbound "settings.servers"`, `flat "settings" ("address", "port", ... directly in "settings")`)
++	legacyUser := false
++	if v.LegacyServers != nil && v.Address.Address == nil {
++		var user HTTPClientConfig
++		s, err := readLegacyEndpoint(v.LegacyServers, &user)
++		if err != nil {
++			return nil, err
++		}
++		legacyUser = len(s.Users) == 1
++		user.Headers = v.Headers
++		user.Address, user.Port, user.LegacyServers = *s.Address, s.Port, nil
++		v = &user
+ 	}
+ 	config := new(http.ClientConfig)
+ 
+@@ -71,7 +79,7 @@ func (v *HTTPClientConfig) Build() (proto.Message, error) {
+ 		Address: v.Address.Build(),
+ 		Port:    uint32(v.Port),
+ 	}
+-	if len(v.Username) > 0 {
++	if legacyUser || len(v.Username) > 0 {
+ 		account := &HTTPAccount{
+ 			Username: v.Username,
+ 			Password: v.Password,
+diff --git a/infra/conf/legacy_outbound.go b/infra/conf/legacy_outbound.go
+new file mode 100644
+index 0000000..fb6a22c
+--- /dev/null
++++ b/infra/conf/legacy_outbound.go
+@@ -0,0 +1,46 @@
++package conf
++
++import (
++	"encoding/json"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++// Remnawave panels may still emit Xray v26.11.9 single-server outbounds.
++// Keep addresses outside user data. The ordinary builders and transport
++// security checks must see the same destination and credentials.
++type legacyEndpoint struct {
++	Address *Address          `json:"address"`
++	Port    uint16            `json:"port"`
++	Users   []json.RawMessage `json:"users"`
++
++	// Shadowsocks and Trojan put credentials directly on the server.
++	Email    string `json:"email"`
++	Level    byte   `json:"level"`
++	Password string `json:"password"`
++	Method   string `json:"method"`
++	Flow     string `json:"flow"`
++}
++
++func readLegacyEndpoint(raw json.RawMessage, user any) (*legacyEndpoint, error) {
++	var servers []legacyEndpoint
++	if err := json.Unmarshal(raw, &servers); err != nil {
++		return nil, err
++	}
++	if len(servers) != 1 || servers[0].Address == nil || servers[0].Address.String() == "" {
++		return nil, errors.New("expected one legacy outbound server with an address")
++	}
++	s := &servers[0]
++	if len(s.Users) > 1 || (len(s.Users) > 0 && user == nil) {
++		return nil, errors.New("unexpected number of legacy outbound users")
++	}
++	if len(s.Users) == 1 {
++		if string(s.Users[0]) == "null" {
++			return nil, errors.New("invalid legacy outbound user")
++		}
++		if err := json.Unmarshal(s.Users[0], user); err != nil {
++			return nil, err
++		}
++	}
++	return s, nil
++}
+diff --git a/infra/conf/legacy_outbound_test.go b/infra/conf/legacy_outbound_test.go
+new file mode 100644
+index 0000000..043b05a
+--- /dev/null
++++ b/infra/conf/legacy_outbound_test.go
+@@ -0,0 +1,115 @@
++package conf
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"google.golang.org/protobuf/proto"
++)
++
++func legacyBuild(protocol, settings string) (proto.Message, error) {
++	raw := json.RawMessage(settings)
++	return (&OutboundDetourConfig{Protocol: protocol, Settings: &raw}).Build()
++}
++
++func TestLegacyOutboundEquivalent(t *testing.T) {
++	const endpoint = `"address":"127.0.0.1","port":443`
++	const account = `"email":"test@example.invalid","level":4,`
++	for _, tc := range []struct{ protocol, user, options string }{
++		{"vless", account + `"id":"test","encryption":"none","flow":"xtls-rprx-vision","testpre":3,"testseed":[4,5]`, `"multiplex":{"maxInnerConns":8},`},
++		{"vmess", account + `"id":"test","security":"aes-128-gcm","experiments":"demo"`, ""},
++		{"http", account + `"user":"alice","pass":"test"`, `"headers":{"X-Test":"a"},`},
++		{"socks", account + `"user":"alice","pass":"test"`, ""},
++		{"http", "", ""},
++		{"socks", "", ""},
++		{"trojan", account + `"password":"test"`, ""},
++		{"shadowsocks", account + `"method":"aes-128-gcm","password":"test"`, ""},
++		{"shadowsocks", `"method":"2022-blake3-aes-128-gcm","password":"AAAAAAAAAAAAAAAAAAAAAA=="`, ""},
++	} {
++		t.Run(tc.protocol, func(t *testing.T) {
++			flat := endpoint
++			if tc.user != "" {
++				flat += "," + tc.user
++			}
++			legacy := flat
++			key := "servers"
++			if tc.protocol == "vless" || tc.protocol == "vmess" {
++				key = "vnext"
++			}
++			if tc.user != "" && tc.protocol != "shadowsocks" && tc.protocol != "trojan" {
++				legacy = endpoint + `,"users":[{` + tc.user + `}]`
++			}
++			want, err := legacyBuild(tc.protocol, "{"+tc.options+flat+"}")
++			if err != nil {
++				t.Fatal(err)
++			}
++			got, err := legacyBuild(tc.protocol, `{`+tc.options+`"`+key+`":[{`+legacy+`}]}`)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if !proto.Equal(want, got) {
++				t.Fatalf("outbounds differ: %v vs %v", want, got)
++			}
++		})
++	}
++}
++
++func TestLegacyOutboundRejected(t *testing.T) {
++	for _, tc := range []struct{ protocol, settings string }{
++		{"vless", `{"vnext":[]}`},
++		{"vless", `{"vnext":[null]}`},
++		{"vless", `{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"test","encryption":"none","reverse":{"tag":"r"}}]}]}`},
++		{"vless", `{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"test","encryption":"invalid"}]}]}`},
++		{"vmess", `{"vnext":[{"address":"127.0.0.1","port":443,"users":[]}]}`},
++		{"vmess", `{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"test"},{"id":"other"}]}]}`},
++		{"vmess", `{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":123}]}]}`},
++		{"http", `{"servers":[{"address":"127.0.0.1","port":443,"users":[null]}]}`},
++		{"http", `{"servers":[{"address":"127.0.0.1","port":443,"users":[{},{}]}]}`},
++		{"socks", `{"servers":[{"address":"127.0.0.1"},{"address":"127.0.0.2"}]}`},
++		{"socks", `{"servers":[{"port":443}]}`},
++		{"socks", `{"servers":[{"address":"127.0.0.1","port":65536}]}`},
++		{"trojan", `{"servers":[{"address":"127.0.0.1","port":443,"password":"test","flow":"old"}]}`},
++		{"trojan", `{"servers":[{"address":"127.0.0.1","port":443}]}`},
++		{"shadowsocks", `{"servers":[{"address":"127.0.0.1","port":443,"method":"invalid","password":"test"}]}`},
++	} {
++		t.Run(tc.protocol, func(t *testing.T) {
++			if _, err := legacyBuild(tc.protocol, tc.settings); err == nil {
++				t.Fatal("invalid legacy settings accepted")
++			}
++		})
++	}
++}
++
++func TestLegacyOutboundTransportSecurity(t *testing.T) {
++	for protocol, settings := range map[string]string{
++		"vless":  `{"vnext":[{"address":"192.0.2.1","port":443,"users":[{"address":"127.0.0.1","id":"test","encryption":"none"}]}]}`,
++		"trojan": `{"servers":[{"address":"192.0.2.1","port":443,"password":"test"}]}`,
++	} {
++		if _, err := legacyBuild(protocol, settings); err == nil || !strings.Contains(err.Error(), "without TLS") {
++			t.Errorf("%s: expected transport security error, got %v", protocol, err)
++		}
++	}
++}
++
++func TestLegacyOutboundAccountPresence(t *testing.T) {
++	for _, protocol := range []string{"socks", "http"} {
++		build := func(settings string) proto.Message {
++			t.Helper()
++			cfg, err := legacyBuild(protocol, settings)
++			if err != nil {
++				t.Fatal(err)
++			}
++			return cfg
++		}
++		plain := build(`{"address":"127.0.0.1","port":443}`)
++		mixed := build(`{"address":"127.0.0.1","port":443,"servers":[{"address":"127.0.0.2","port":80}]}`)
++		if !proto.Equal(plain, mixed) {
++			t.Errorf("%s: expected flat address to take precedence", protocol)
++		}
++		auth := build(`{"servers":[{"address":"127.0.0.1","port":443,"users":[{"user":"","pass":"test"}]}]}`)
++		if proto.Equal(plain, auth) {
++			t.Errorf("%s: explicit user was discarded", protocol)
++		}
++	}
++}
+diff --git a/infra/conf/shadowsocks.go b/infra/conf/shadowsocks.go
+index cd8fbe2..dffe01d 100644
+--- a/infra/conf/shadowsocks.go
++++ b/infra/conf/shadowsocks.go
+@@ -186,12 +186,16 @@ type ShadowsocksClientConfig struct {
+ 	Cipher   string  `json:"method"`
+ 	Password string  `json:"password"`
+ 
+-	LegacyServers json.RawMessage `json:"servers"` // removed legacy nested format
++	LegacyServers json.RawMessage `json:"servers"`
+ }
+ 
+ func (v *ShadowsocksClientConfig) Build() (proto.Message, error) {
+-	if v.LegacyServers != nil {
+-		return nil, errors.PrintRemovedFeatureError(`Shadowsocks outbound "settings.servers"`, `flat "settings" ("address", "port", ... directly in "settings")`)
++	if v.LegacyServers != nil && v.Address.Address == nil {
++		s, err := readLegacyEndpoint(v.LegacyServers, nil)
++		if err != nil {
++			return nil, err
++		}
++		*v = ShadowsocksClientConfig{Address: *s.Address, Port: s.Port, Level: s.Level, Email: s.Email, Password: s.Password, Cipher: s.Method}
+ 	}
+ 	errors.PrintNonRemovalDeprecatedFeatureWarning("Shadowsocks (with no Forward Secrecy, etc.)", "VLESS Encryption")
+ 
+diff --git a/infra/conf/socks.go b/infra/conf/socks.go
+index a491773..f968d05 100644
+--- a/infra/conf/socks.go
++++ b/infra/conf/socks.go
+@@ -3,7 +3,6 @@ package conf
+ import (
+ 	"encoding/json"
+ 
+-	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/common/serial"
+ 	"github.com/xtls/xray-core/proxy/socks"
+@@ -75,12 +74,20 @@ type SocksClientConfig struct {
+ 	Username string  `json:"user"`
+ 	Password string  `json:"pass"`
+ 
+-	LegacyServers json.RawMessage `json:"servers"` // removed legacy nested format
++	LegacyServers json.RawMessage `json:"servers"`
+ }
+ 
+ func (v *SocksClientConfig) Build() (proto.Message, error) {
+-	if v.LegacyServers != nil {
+-		return nil, errors.PrintRemovedFeatureError(`SOCKS outbound "settings.servers"`, `flat "settings" ("address", "port", ... directly in "settings")`)
++	legacyUser := false
++	if v.LegacyServers != nil && v.Address.Address == nil {
++		var user SocksClientConfig
++		s, err := readLegacyEndpoint(v.LegacyServers, &user)
++		if err != nil {
++			return nil, err
++		}
++		legacyUser = len(s.Users) == 1
++		user.Address, user.Port, user.LegacyServers = *s.Address, s.Port, nil
++		v = &user
+ 	}
+ 	config := new(socks.ClientConfig)
+ 
+@@ -88,7 +95,7 @@ func (v *SocksClientConfig) Build() (proto.Message, error) {
+ 		Address: v.Address.Build(),
+ 		Port:    uint32(v.Port),
+ 	}
+-	if len(v.Username) > 0 {
++	if legacyUser || len(v.Username) > 0 {
+ 		account := &SocksAccount{
+ 			Username: v.Username,
+ 			Password: v.Password,
+diff --git a/infra/conf/trojan.go b/infra/conf/trojan.go
+index 4a07df8..96be4c5 100644
+--- a/infra/conf/trojan.go
++++ b/infra/conf/trojan.go
+@@ -25,13 +25,20 @@ type TrojanClientConfig struct {
+ 	Email    string  `json:"email"`
+ 	Password string  `json:"password"`
+ 
+-	LegacyServers json.RawMessage `json:"servers"` // removed legacy nested format
++	LegacyServers json.RawMessage `json:"servers"`
+ }
+ 
+ // Build implements Buildable
+ func (c *TrojanClientConfig) Build() (proto.Message, error) {
+-	if c.LegacyServers != nil {
+-		return nil, errors.PrintRemovedFeatureError(`Trojan outbound "settings.servers"`, `flat "settings" ("address", "port", ... directly in "settings")`)
++	if c.LegacyServers != nil && c.Address.Address == nil {
++		s, err := readLegacyEndpoint(c.LegacyServers, nil)
++		if err != nil {
++			return nil, err
++		}
++		if s.Flow != "" {
++			return nil, errors.PrintRemovedFeatureError("Flow for Trojan", "")
++		}
++		*c = TrojanClientConfig{Address: *s.Address, Port: s.Port, Level: s.Level, Email: s.Email, Password: s.Password}
+ 	}
+ 	errors.PrintNonRemovalDeprecatedFeatureWarning("Trojan (with no Flow, etc.)", "VLESS with Flow & Seed")
+ 
+diff --git a/infra/conf/vless.go b/infra/conf/vless.go
+index b17dce7..6052232 100644
+--- a/infra/conf/vless.go
++++ b/infra/conf/vless.go
+@@ -234,13 +234,26 @@ type VLessOutboundConfig struct {
+ 	Testpre    uint32              `json:"testpre"`
+ 	Testseed   []uint32            `json:"testseed"`
+ 
+-	LegacyVnext json.RawMessage `json:"vnext"` // removed legacy nested format
++	LegacyVnext json.RawMessage `json:"vnext"`
+ }
+ 
+ // Build implements Buildable
+ func (c *VLessOutboundConfig) Build() (proto.Message, error) {
+-	if c.LegacyVnext != nil {
+-		return nil, errors.PrintRemovedFeatureError(`VLESS outbound "settings.vnext"`, `flat "settings" ("address", "port", ... directly in "settings")`)
++	if c.LegacyVnext != nil && c.Address.Address == nil {
++		var user VLessOutboundConfig
++		s, err := readLegacyEndpoint(c.LegacyVnext, &user)
++		if err != nil {
++			return nil, err
++		}
++		if len(s.Users) != 1 {
++			return nil, errors.New("expected one legacy vnext user")
++		}
++		if user.Reverse != nil {
++			return nil, errors.New("VLESS reverse requires flat settings")
++		}
++		user.Multiplex = c.Multiplex
++		user.Address, user.Port, user.LegacyVnext = *s.Address, s.Port, nil
++		*c = user
+ 	}
+ 	multiplex, err := c.Multiplex.Build()
+ 	if err != nil {
+diff --git a/infra/conf/vmess.go b/infra/conf/vmess.go
+index 7eddafe..5dfb3da 100644
+--- a/infra/conf/vmess.go
++++ b/infra/conf/vmess.go
+@@ -112,14 +112,24 @@ type VMessOutboundConfig struct {
+ 	Experiments string           `json:"experiments"`
+ 	Multiplex   *MultiplexConfig `json:"multiplex"`
+ 
+-	LegacyVnext json.RawMessage `json:"vnext"` // removed legacy nested format
++	LegacyVnext json.RawMessage `json:"vnext"`
+ }
+ 
+ // Build implements Buildable
+ func (c *VMessOutboundConfig) Build() (proto.Message, error) {
+-	if c.LegacyVnext != nil {
+-		return nil, errors.PrintRemovedFeatureError(`VMess outbound "settings.vnext"`, `flat "settings" ("address", "port", ... directly in "settings")`)
++	if c.LegacyVnext != nil && c.Address.Address == nil {
++		var user VMessOutboundConfig
++		s, err := readLegacyEndpoint(c.LegacyVnext, &user)
++		if err != nil {
++			return nil, err
++		}
++		if len(s.Users) != 1 {
++			return nil, errors.New("expected one legacy vnext user")
++		}
++		user.Multiplex = c.Multiplex
++		user.Address, user.Port, user.LegacyVnext = *s.Address, s.Port, nil
++		*c = user
+ 	}
+ 	errors.PrintNonRemovalDeprecatedFeatureWarning("VMess (with no Forward Secrecy, etc.)", "VLESS Encryption")
+ 
+ 	multiplex, err := c.Multiplex.Build()
