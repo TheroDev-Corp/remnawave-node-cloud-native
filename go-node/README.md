@@ -43,7 +43,7 @@ testdata/node           fixture.mjs: runs the TS node's own code/packages for cr
 
 ```bash
 go test ./...                              # unit + TLS end-to-end
-XRAY_BINARY=/path/to/xray go test ./...    # + supervisor tests against a real xray v26.11.9 (the pinned version)
+XRAY_BINARY=/path/to/xray go test ./...    # + supervisor tests against a real xray v26.12.22 (the pinned version)
 ```
 
 The cross-checks run when `node` is installed and `npm ci` has been run in the repo root:
@@ -128,7 +128,7 @@ KIND_CONTEXT=kind-rwnode KIND_IMAGE=remnawave-node-go:dev go test -v -timeout 30
 
 ## Image and resources (milestone 5)
 
-`Dockerfile` builds a static Go binary (`CGO_ENABLED=0`) and copies it onto `scratch` with xray-core v26.11.9 built with the REMNA-1 patch (`/usr/local/bin/xray`, `rw-core` symlink, geoip/geosite), geocheck 0.3.0, `asn-prefixes.lmdb`, and CA certificates. Downloads are checksum-verified like in `docker/Dockerfile`. No shell, no s6, no Node.js.
+`Dockerfile` builds a static Go binary (`CGO_ENABLED=0`) and copies it onto `scratch` with xray-core v26.12.22 (`/usr/local/bin/xray`, `rw-core` symlink, geoip/geosite), geocheck 0.3.0, `asn-prefixes.lmdb`, and CA certificates. The Xray build includes the REMNA-1 rate limiter and `patches/xray-outbound-compat.patch` to preserve support for nested `vnext` and `servers` outbound settings. Downloads are checksum-verified like in `docker/Dockerfile`. No shell, no s6, no Node.js.
 
 ```bash
 docker buildx build -t remnawave-node-go go-node
@@ -237,6 +237,58 @@ How it stays out of the panel's way:
 - Scrapes are serialized and time out after 10 s. Each one costs a handful of gRPC calls: `GetSysStats`, three `QueryStats`, `GetAllOnlineUsers`, `GetOutboundStatus`, and one `GetBalancerInfo` per balancer.
 
 `internal/node/metrics_e2e_test.go` checks all of this against a real xray: burstObservatory with two live relays and a dead one behind leastLoad and leastPing balancers, real downloads with panel resets between scrapes, online users (the client leaves from the host's LAN address), and an xray SIGKILL. Every scrape is parsed by a strict reader of the text format.
+
+### Linux memory
+
+Each scrape reads the node and its supervised Xray child independently of gRPC, using the container's existing procfs and cgroup v2 mounts. This works on `scratch` as a non-root user. No memory collection runs with `METRICS_PORT` unset. Unreadable or missing fields are omitted, including derived values that need them. Process samples for Xray disappear when it exits or changes during collection. PIDs and cgroup paths never appear in labels.
+
+All memory sizes are gauges in bytes. Process gauges use `process="node"` or `process="xray"`. Linux reports the source fields in KiB.
+
+| Metric | Source and meaning |
+|---|---|
+| `remnanode_process_memory_rss_bytes` | `/proc/<pid>/status` field `VmRSS`, approximate resident set size |
+| `remnanode_process_memory_rss_anon_bytes`, `_rss_file_bytes`, `_rss_shmem_bytes` | `RssAnon`, `RssFile`, `RssShmem` split RSS into anonymous, file-backed and shared memory |
+| `remnanode_process_memory_swap_bytes` | `VmSwap`, private anonymous memory in swap |
+| `remnanode_process_memory_anon_thp_bytes` | `AnonHugePages` from `smaps_rollup` when readable |
+
+The node resolves its own cgroup from `/proc/self/cgroup` and `/proc/self/mountinfo`. Cgroup values include descendants and may include other processes. Shared pages can count towards both processes' RSS. Cgroup usage also includes cache and kernel memory. These totals need not match.
+
+| Metric | Source and meaning |
+|---|---|
+| `remnanode_cgroup_memory_current_bytes`, `_max_bytes` | `memory.current` and this group's `memory.max` (`+Inf` for `max`). Ancestors can impose tighter limits. |
+| `remnanode_cgroup_memory_working_set_bytes` | Estimate `max(0, memory.current - inactive_file)` |
+| `remnanode_cgroup_memory_anon_bytes`, `_file_bytes`, `_kernel_bytes`, `_sock_bytes` | `memory.stat` anonymous memory, file cache, kernel memory and socket buffers |
+| `remnanode_cgroup_memory_anon_thp_bytes`, `_shmem_bytes` | `memory.stat` anonymous transparent huge pages and shared memory. These fields overlap other totals. |
+| `remnanode_cgroup_memory_active_anon_bytes`, `_inactive_anon_bytes`, `_inactive_file_bytes` | Corresponding `memory.stat` LRU counters in bytes |
+| `remnanode_cgroup_memory_anon_lru_gap_bytes` | Signed `active_anon + inactive_anon - anon`. Shared memory, partially mapped huge pages and accounting timing can affect this difference. It cannot quantify THP fragmentation. |
+| `remnanode_cgroup_memory_events_total{event="max"}` | Cumulative `memory.events` counter for attempts to exceed the limit. Reclaim can succeed without an OOM. |
+| `remnanode_cgroup_memory_events_total{event="oom"}`, `{event="oom_kill"}` | Separate counters for OOM conditions and processes killed by an OOM killer. The counters follow the cgroup lifetime. |
+
+Compare these PromQL queries for the same scrape target and time window. Use `remnanode_ha_leader` to identify role changes. The existing Xray runtime metrics report allocated heap objects (`Alloc`), memory obtained from the OS (`Sys`) and completed GC cycles. A gap between RSS and Alloc alone does not establish a leak.
+
+```promql
+# Plot both processes' RSS, Xray Alloc and Sys in MiB.
+remnanode_process_memory_rss_bytes / 1024^2
+remnanode_xray_memory_alloc_bytes / 1024^2
+remnanode_xray_memory_sys_bytes / 1024^2
+
+# Xray GC cycles per second.
+rate(remnanode_xray_gc_total[5m])
+
+# Working set as a percentage of a finite, positive local limit.
+100 * remnanode_cgroup_memory_working_set_bytes
+  / ((remnanode_cgroup_memory_max_bytes > 0) and (remnanode_cgroup_memory_max_bytes < +Inf))
+
+# Inspect the signed gap alongside shmem and THP in MiB.
+remnanode_cgroup_memory_anon_lru_gap_bytes / 1024^2
+remnanode_cgroup_memory_shmem_bytes / 1024^2
+remnanode_cgroup_memory_anon_thp_bytes / 1024^2
+
+# Limit hits, OOM conditions and kills over 15 minutes, split by event.
+increase(remnanode_cgroup_memory_events_total[15m])
+```
+
+See [the local relay memory experiments](scripts/relay-memory/) for the synthetic workloads and profiling tools.
 
 ## Adaptive CPU Throttling
 

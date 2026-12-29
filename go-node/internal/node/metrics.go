@@ -14,7 +14,7 @@ import (
 
 // Metrics: an opt-in Prometheus endpoint (METRICS_PORT, plain HTTP, its
 // own port). It is Go-only and not on NODE_PORT, so the panel sees nothing
-// new. Everything comes from xray's gRPC API and the node's own state;
+// new. Data comes from xray's gRPC API, the node's state and Linux memory accounting;
 // there are no per-user labels, only counts and sums, so cardinality grows
 // with inbounds, outbounds and balancers, not with users.
 
@@ -137,6 +137,9 @@ func (n *Node) CollectMetrics(ctx context.Context) []byte {
 	}
 	if n.Cfg != nil && n.Cfg.CPUThrottleEnabled {
 		writeCPUThrottleMetrics(w, activeCPUThrottle.Load())
+	}
+	if n.Cfg != nil && n.Cfg.MetricsPort != 0 {
+		n.writeMemoryMetrics(w, st.PID, starts)
 	}
 	return w.Bytes()
 }
