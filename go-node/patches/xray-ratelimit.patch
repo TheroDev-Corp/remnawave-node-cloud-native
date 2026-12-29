@@ -1,8 +1,8 @@
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index 2717df5..b46b8e1 100644
+index f7811ab..605eef1 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -184,6 +184,11 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
+@@ -167,6 +167,11 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link)
  		}
  	}
  
@@ -14,10 +14,10 @@ index 2717df5..b46b8e1 100644
  	return inboundLink, outboundLink
  }
  
-@@ -218,6 +223,11 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
- 		}
+@@ -204,6 +209,11 @@ func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager
+ 	} else {
+ 		link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader, Counter: uplinkCounter}
  	}
- 
 +	if ShouldPace(ctx) && !isRateLimitedContext(ctx) {
 +		flow := new(rateFlow)
 +		link.Reader = newPacedReader(ctx, link.Reader.(buf.TimeoutReader), flow)
@@ -26,7 +26,7 @@ index 2717df5..b46b8e1 100644
  	return link
  }
  
-@@ -284,6 +294,9 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+@@ -270,6 +280,9 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
  
  	sniffingRequest := content.SniffingRequest
  	inbound, outbound := d.getLink(ctx)
@@ -36,7 +36,7 @@ index 2717df5..b46b8e1 100644
  	if !sniffingRequest.Enabled {
  		go d.routedDispatch(ctx, outbound, destination)
  	} else {
-@@ -339,6 +352,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+@@ -325,6 +338,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
  		ctx = session.ContextWithContent(ctx, content)
  	}
  	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
@@ -347,10 +347,10 @@ index 0000000..529d507
 +}
 diff --git a/app/dispatcher/ratelimit_lifecycle_test.go b/app/dispatcher/ratelimit_lifecycle_test.go
 new file mode 100644
-index 0000000..405aa04
+index 0000000..fb15edb
 --- /dev/null
 +++ b/app/dispatcher/ratelimit_lifecycle_test.go
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,77 @@
 +package dispatcher
 +
 +import (
@@ -360,13 +360,8 @@ index 0000000..405aa04
 +	"time"
 +
 +	"github.com/xtls/xray-core/common/buf"
-+
-+	"github.com/xtls/xray-core/transport"
 +)
 +
-+func (d *DefaultDispatcher) PacedTestLinks(ctx context.Context) (*transport.Link, *transport.Link) {
-+	return d.getLink(ctx)
-+}
 +func EnablePacingForTest() (func(int64), func()) {
 +	old := globalRateLimitEnabled
 +	globalRateLimitEnabled = true
@@ -433,12 +428,76 @@ index 0000000..405aa04
 +		t.Fatalf("retry: %v, %d bytes", err, mb.Len())
 +	}
 +}
+diff --git a/app/dispatcher/ratelimit_splice_test.go b/app/dispatcher/ratelimit_splice_test.go
+new file mode 100644
+index 0000000..12e86ed
+--- /dev/null
++++ b/app/dispatcher/ratelimit_splice_test.go
+@@ -0,0 +1,58 @@
++package dispatcher_test
++
++import (
++	"bytes"
++	"context"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/app/dispatcher"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/common/signal"
++	"github.com/xtls/xray-core/proxy"
++)
++
++// A managed connection may acquire a non-zero limit after it starts.
++// Even initially unlimited traffic must pass through the wrapped writer.
++func TestManagedCopyDoesNotSpliceAroundWriter(t *testing.T) {
++	_, restore := dispatcher.EnablePacingForTest()
++	defer restore()
++	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{CanSpliceCopy: 1})
++	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	dst, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer dst.Close()
++	src, err := listener.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer src.Close()
++	if err := src.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := dst.Write([]byte("downlink")); err != nil {
++		t.Fatal(err)
++	}
++	if err := dst.(*net.TCPConn).CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++	var got bytes.Buffer
++	link := dispatcher.WrapLink(ctx, nil, nil, &buf.Link{Reader: buf.NewReader(src), Writer: buf.NewWriter(&got)})
++	timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
++	defer timer.SetTimeout(0)
++	if err := proxy.CopyRawConnIfExist(ctx, src, dst, link.Writer, timer, nil); err != nil {
++		t.Fatal(err)
++	}
++	if got.String() != "downlink" {
++		t.Fatalf("managed writer received %q", got.String())
++	}
++}
 diff --git a/app/dispatcher/ratelimit_test.go b/app/dispatcher/ratelimit_test.go
 new file mode 100644
-index 0000000..8ae4312
+index 0000000..f8c3aa9
 --- /dev/null
 +++ b/app/dispatcher/ratelimit_test.go
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,374 @@
 +package dispatcher
 +
 +import (
@@ -451,13 +510,12 @@ index 0000000..8ae4312
 +	"testing"
 +	"time"
 +
++	"github.com/xtls/xray-core/app/outbound"
 +	"github.com/xtls/xray-core/common"
 +	"github.com/xtls/xray-core/common/buf"
 +	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/pipe"
 +	"github.com/xtls/xray-core/common/session"
-+	"github.com/xtls/xray-core/features/outbound"
-+	"github.com/xtls/xray-core/transport"
-+	"github.com/xtls/xray-core/transport/pipe"
 +)
 +
 +func TestUpdateRateLimit(t *testing.T) {
@@ -624,7 +682,7 @@ index 0000000..8ae4312
 +	}
 +
 +	r, w := pipe.New()
-+	wrapped := WrapLink(apiInCtx, nil, nil, &transport.Link{Reader: r, Writer: w})
++	wrapped := WrapLink(apiInCtx, nil, nil, &buf.Link{Reader: r, Writer: w})
 +	if _, ok := wrapped.Reader.(*rateLimitReader); ok {
 +		t.Fatal("expected REMNAWAVE_API_INBOUND WrapLink reader not to be rate-limited")
 +	}
@@ -634,7 +692,7 @@ index 0000000..8ae4312
 +
 +	apiOutCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Tag: apiOutboundTag}})
 +	r2, w2 := pipe.New()
-+	wrapped2 := WrapLink(apiOutCtx, nil, nil, &transport.Link{Reader: r2, Writer: w2})
++	wrapped2 := WrapLink(apiOutCtx, nil, nil, &buf.Link{Reader: r2, Writer: w2})
 +	if _, ok := wrapped2.Reader.(*rateLimitReader); ok {
 +		t.Fatal("expected REMNAWAVE_API outbound WrapLink reader not to be rate-limited")
 +	}
@@ -653,7 +711,7 @@ index 0000000..8ae4312
 +	globalRateLimiter.setRate(100000)
 +
 +	r, w := pipe.New()
-+	normalLink := WrapLink(context.Background(), nil, nil, &transport.Link{Reader: r, Writer: w})
++	normalLink := WrapLink(context.Background(), nil, nil, &buf.Link{Reader: r, Writer: w})
 +	if _, ok := normalLink.Reader.(*rateLimitReader); !ok {
 +		t.Fatalf("expected WrapLink reader to be *rateLimitReader, got %T", normalLink.Reader)
 +	}
@@ -663,7 +721,7 @@ index 0000000..8ae4312
 +
 +	r2, w2 := pipe.New()
 +	markedCtx := markRateLimitedContext(context.Background())
-+	muxLink := WrapLink(markedCtx, nil, nil, &transport.Link{Reader: r2, Writer: w2})
++	muxLink := WrapLink(markedCtx, nil, nil, &buf.Link{Reader: r2, Writer: w2})
 +	if _, ok := muxLink.Reader.(*rateLimitReader); ok {
 +		t.Fatal("expected marked (mux sub-stream) WrapLink reader not to be double-wrapped")
 +	}
@@ -700,7 +758,7 @@ index 0000000..8ae4312
 +	d := &DefaultDispatcher{ohm: &dummyOutboundManager{}}
 +	ctx := context.Background()
 +	r, w := pipe.New()
-+	link := &transport.Link{Reader: r, Writer: w}
++	link := &buf.Link{Reader: r, Writer: w}
 +	dest := net.Destination{Network: net.Network_TCP, Address: net.LocalHostIP, Port: 80}
 +
 +	// DispatchLink wraps outbound and marks ctx
@@ -995,41 +1053,33 @@ index 0000000..ac8b056
 +}
 diff --git a/app/dispatcher/xudp_reconnect_test.go b/app/dispatcher/xudp_reconnect_test.go
 new file mode 100644
-index 0000000..3d02152
+index 0000000..425dde0
 --- /dev/null
 +++ b/app/dispatcher/xudp_reconnect_test.go
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,99 @@
 +package dispatcher_test
 +
 +import (
 +	"context"
-+	"github.com/xtls/xray-core/app/dispatcher"
 +	"testing"
 +	"time"
 +
++	"github.com/xtls/xray-core/app/dispatcher"
 +	"github.com/xtls/xray-core/common/buf"
-+	"github.com/xtls/xray-core/common/mux"
 +	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/pipe"
 +	"github.com/xtls/xray-core/common/session"
-+	"github.com/xtls/xray-core/transport"
-+	"github.com/xtls/xray-core/transport/pipe"
++	mux "github.com/xtls/xray-core/proxy/vless/multiplex"
 +)
-+
-+type xudpTestDispatcher struct {
-+	dispatcher.DefaultDispatcher
-+	opened chan *transport.Link
-+}
-+
-+func (d *xudpTestDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*transport.Link, error) {
-+	in, out := d.PacedTestLinks(ctx)
-+	d.opened <- out
-+	return in, nil
-+}
 +
 +func TestXUDPReconnectKeepsPacedLink(t *testing.T) {
 +	setRate, restore := dispatcher.EnablePacingForTest()
 +	defer restore()
-+	d := &xudpTestDispatcher{opened: make(chan *transport.Link, 2)}
++	opened := make(chan *buf.Link, 2)
++	dispatch := func(ctx context.Context, _ net.Destination, link *buf.Link) error {
++		opened <- dispatcher.WrapLink(ctx, nil, nil, link)
++		return nil
++	}
 +	target := net.UDPDestination(net.LocalHostIP, 8053)
 +	id := [8]byte{'p', 'a', 'c', 'e', 'd', 'u', 'd', 'p'}
 +	defer func() {
@@ -1044,10 +1094,7 @@ index 0000000..3d02152
 +	attach := func(b byte) func() {
 +		ctx, cancel := context.WithCancel(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}}))
 +		r, w := pipe.New()
-+		worker, err := mux.NewServerWorker(ctx, d, &transport.Link{Reader: r, Writer: buf.Discard})
-+		if err != nil {
-+			t.Fatal(err)
-+		}
++		worker := mux.NewServerWorker(ctx, dispatch, &buf.Link{Reader: r, Writer: buf.Discard})
 +		packet := buf.New()
 +		packet.UDP = &target
 +		meta := mux.FrameMetadata{GlobalID: id, SessionID: 1, SessionStatus: mux.SessionStatusNew, Option: mux.OptionData, Target: target}
@@ -1059,27 +1106,29 @@ index 0000000..3d02152
 +			t.Fatal(err)
 +		}
 +		return func() {
-+			cancel()
-+			w.Close()
-+			<-worker.WaitClosed()
++			defer cancel()
++			defer w.Close()
 +			until := time.Now().Add(time.Second)
-+			for time.Now().Before(until) {
-+				mux.XUDPManager.Lock()
-+				x := mux.XUDPManager.Map[id]
-+				detached := x != nil && x.Status == mux.Expiring
-+				mux.XUDPManager.Unlock()
-+				if detached {
-+					return
-+				}
++			for worker.ActiveConnections() == 0 && time.Now().Before(until) {
 +				time.Sleep(time.Millisecond)
 +			}
-+			t.Fatal("mux did not detach")
++			if worker.ActiveConnections() != 1 {
++				t.Fatal("mux did not admit the flow")
++			}
++			cancel()
++			<-worker.WaitClosed()
++			for worker.ActiveConnections() != 0 && time.Now().Before(until) {
++				time.Sleep(time.Millisecond)
++			}
++			if worker.ActiveConnections() != 0 {
++				t.Fatal("mux did not detach")
++			}
 +		}
 +	}
 +	detach := attach('a')
-+	var link *transport.Link
++	var link *buf.Link
 +	select {
-+	case link = <-d.opened:
++	case link = <-opened:
 +	case <-time.After(time.Second):
 +		t.Fatal("missing UDP dispatch")
 +	}
@@ -1092,27 +1141,39 @@ index 0000000..3d02152
 +	}
 +	read("a")
 +	detach()
-+	setRate(1_000_000)
++	setRate(1)
 +	detach = attach('b')
++	mb, err := link.Reader.(buf.TimeoutReader).ReadMultiBufferTimeout(25 * time.Millisecond)
++	if err != buf.ErrReadTimeout || len(mb) != 0 {
++		t.Fatalf("unpaced reconnect: %q, %v", mb.String(), err)
++	}
++	setRate(1_000_000)
 +	read("b")
 +	detach()
 +	select {
-+	case <-d.opened:
++	case <-opened:
 +		t.Fatal("reconnect dispatched a replacement link")
 +	default:
 +	}
 +}
 diff --git a/proxy/proxy.go b/proxy/proxy.go
-index ab7d7ab..794810b 100644
+index cb5314d..acdffe8 100644
 --- a/proxy/proxy.go
 +++ b/proxy/proxy.go
-@@ -739,6 +739,9 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
- 			return readV(ctx, reader, writer, timer, readCounter)
- 		}
- 	}
-+	if dispatcher.ShouldPace(ctx) {
-+		return readV(ctx, reader, writer, timer, readCounter)
-+	}
+@@ -16,6 +16,7 @@ import (
+ 	"time"
  
- 	for {
- 		inbound := session.InboundFromContext(ctx)
+ 	"github.com/pires/go-proxyproto"
++	"github.com/xtls/xray-core/app/dispatcher"
+ 	"github.com/xtls/xray-core/app/routing"
+ 	"github.com/xtls/xray-core/app/stats"
+ 	"github.com/xtls/xray-core/common/buf"
+@@ -731,7 +732,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
+ 	readerConn, readCounter, _ := UnwrapRawConn(readerConn)
+ 	writerConn, _, writeCounter := UnwrapRawConn(writerConn)
+ 	reader := buf.NewReader(readerConn)
+-	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
++	if (runtime.GOOS != "linux" && runtime.GOOS != "android") || dispatcher.ShouldPace(ctx) {
+ 		return readV(ctx, reader, writer, timer, readCounter)
+ 	}
+ 	tc, ok := writerConn.(*net.TCPConn)
