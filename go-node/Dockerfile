@@ -18,12 +18,12 @@ ARG XRAY_CORE_VERSION=v26.12.22
 ARG XRAY_CORE_COMMIT=cb0b20ee851d7fd68a903756b0c6ae3cd6486349
 ARG UPSTREAM_REPO=XTLS
 ARG TARGETOS TARGETARCH
-COPY patches/xray-ratelimit.patch /tmp/xray-ratelimit.patch
+COPY patches/xray-ratelimit.patch patches/xray-outbound-compat.patch /tmp/
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     apk add --no-cache git curl ca-certificates \
     && git clone --depth 1 --branch "${XRAY_CORE_VERSION}" "https://github.com/${UPSTREAM_REPO}/Xray-core.git" /tmp/xray-src \
     && test "$(git -C /tmp/xray-src rev-parse HEAD)" = "${XRAY_CORE_COMMIT}" \
-    && git -C /tmp/xray-src apply --whitespace=error /tmp/xray-ratelimit.patch \
+    && git -C /tmp/xray-src apply --whitespace=error /tmp/xray-ratelimit.patch /tmp/xray-outbound-compat.patch \
     && mkdir -p /rootfs/usr/local/bin /rootfs/usr/local/share/xray /rootfs/var/log/xray /rootfs/var/lib/rw-core /rootfs/tmp /rootfs/etc/ssl/certs \
     && (cd /tmp/xray-src && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
         go build -trimpath -ldflags='-s -w' -o /rootfs/usr/local/bin/xray ./main) \
