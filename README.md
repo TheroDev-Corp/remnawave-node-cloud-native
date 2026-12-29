@@ -190,6 +190,7 @@ flowchart TD
 | `K8S_LEASE_NAME` | `remnanode-leader` | Имя K8s Lease ресурса для координации реплик |
 | `PEER_HEADLESS_SERVICE` | *Не задан* | FQDN Headless-сервиса кластера для поиска пиров (например, `remnanode-headless.remnanode.svc.cluster.local`) |
 | `DISABLE_INSTANCE_LOCK` | `false` | Отключение монопольного UNIX-сокета (обязательно `true` в Kubernetes) |
+| `XRAY_DISABLE_THP` | `false` | Запрашивает отключение Transparent Huge Pages (THP) для кучи Go в дочернем процессе Xray |
 | `TRUSTED_PROXIES` | `10.0.0.0/8,...` | Список доверенных подсетей кластера и прокси для извлечения реального IP |
 | `SNI_VERIFICATION` | `false` | Строгая проверка соответствия SNI входящих mTLS соединений |
 | `XRAY_LOCATION_ASSET` | `/usr/local/share/xray` | Директория для файлов `geoip.dat`, `geosite.dat` и ассетов панели |
@@ -277,6 +278,14 @@ inbounds:
 geodata:
   enabled: false
 ```
+
+#### Опциональное отключение THP для Xray
+
+Для проверки влияния Transparent Huge Pages (THP) на память Xray нужен dev-образ Go-узла с поддержкой `XRAY_DISABLE_THP`. Указанный выше релиз `3.5.4-HA` этот флаг не поддерживает.
+
+При `node.disableXrayTHP: true` чарт передаёт `XRAY_DISABLE_THP="true"` только контейнеру `remnanode`. При запуске Xray узел добавляет `disablethp=1` в `GODEBUG` дочернего процесса. Это запрос на отключение THP только для кучи Go в Xray. Настройки хоста, `GODEBUG` родительского процесса, остальные параметры `GODEBUG` и другие переменные окружения сохраняются.
+
+По умолчанию `node.disableXrayTHP` выключен. Если ключ пропущен или равен `false`, чарт не добавляет переменную. Эффект зависит от ядра и нагрузки. Сравните память и загрузку CPU при одинаковом трафике.
 
 ### 3. Установка или обновление чарта
 
