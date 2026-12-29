@@ -14,14 +14,30 @@ current builders before transport security checks run.
 
 As in v26.11.9, a flat `settings.address` takes precedence. An explicit
 HTTP or SOCKS user with an empty username still creates an account.
-HTTP headers and the current VLESS and VMess `multiplex` option belong
-in `settings`. The patch leaves legacy `mux` handling to v26.12.22.
+HTTP headers belong in `settings`.
 
 Use an address on the single nested endpoint. Empty or missing addresses,
 null user entries and unexpected user lists on Trojan or Shadowsocks are
 rejected. Legacy VLESS users cannot set `reverse` and Trojan servers
 cannot set a nonempty `flow`. Current upstream transport and account
 validation still applies.
+
+## Multiplexing on v26.12.22
+
+Xray ignores legacy `outbound.mux` even with `"enabled": true`. It logs
+a warning and `xray run -test` can still report `Configuration OK`.
+Clients relying on this setting alone can open more outbound connections
+because they no longer share a VLESS or VMess session.
+
+To enable native VLESS or VMess multiplexing, configure
+`settings.multiplex` on the outbound. For example, the panel contract
+test sets `"multiplex": {"maxInnerConns": 8}` inside `settings` and
+verifies that two TCP downloads share one VLESS connection. Review each
+legacy mode separately. The patch does not translate old mux options.
+XHTTP transport mode selection, including `stream-one`, remains separate
+from this setting.
+
+## Verification
 
 Run these checks in a clean checkout of the pinned Xray commit with
 `PATCHES` set to the absolute path of this directory.
