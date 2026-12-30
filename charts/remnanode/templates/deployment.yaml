@@ -117,6 +117,10 @@ spec:
             - name: DISABLE_INSTANCE_LOCK
               value: "true"
             {{- end }}
+            {{- if .Values.node.disableXrayTHP }}
+            - name: XRAY_DISABLE_THP
+              value: "true"
+            {{- end }}
             {{- if .Values.node.trustedProxies }}
             - name: TRUSTED_PROXIES
               value: {{ .Values.node.trustedProxies | quote }}

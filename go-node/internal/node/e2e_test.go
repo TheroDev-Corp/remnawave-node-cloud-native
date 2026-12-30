@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -535,10 +536,17 @@ func TestPanelContractEndToEnd(t *testing.T) {
 	// blockDuration 0 is permanent (plugin schema): no automatic restore.
 	plugin["plugin"].(map[string]any)["config"].(map[string]any)["torrentBlocker"].(map[string]any)["blockDuration"] = 0
 	p.must("POST", "/node/plugin/sync", "SyncCommand", plugin, true, 201)
-	// User 2's client runs VLESS with mux: open a session and use it, so the
-	// next request rides the same, already authenticated connection.
-	if got, err := socksGet(vlSocks, target); err != nil || got != payload {
-		t.Fatalf("user 2 over a mux session before the block: %d %v\n%s", got, err, clientLog())
+	// Each GET opens a new SOCKS connection. Two GETs over a single TCP
+	// connection to VLESS prove that the client reuses its mux session.
+	muxServer, connections := countVLESSConnections(t, xc)
+	_, muxSocks, muxLog := startClientXray(t, bin, muxServer, users[0], users[1])
+	for i := 1; i <= 2; i++ {
+		if got, err := socksGet(muxSocks, target); err != nil || got != payload {
+			t.Fatalf("user 2 over a mux session before the block, request %d: %d %v\n%s", i, got, err, muxLog())
+		}
+	}
+	if got := connections.Load(); got != 1 {
+		t.Fatalf("two SOCKS downloads used %d VLESS connections, want one", got)
 	}
 	n.Plugins.HandleWebhook(hook("2", "tcp:203.0.113.10:40000"))
 	// The suspended-user rule is first in xray's live routing (after the API rule).
@@ -546,9 +554,9 @@ func TestPanelContractEndToEnd(t *testing.T) {
 	if err != nil || len(lr.Rules) < 2 || lr.Rules[1].RuleTag != suspendedRuleTag {
 		t.Errorf("live routing must start with the suspended-user rule: %v %v", lr, err)
 	}
-	// Removing the user alone would let this ride the open mux session; the
-	// routing rule cuts it.
-	if got, _ := socksGet(vlSocks, target); got == payload {
+	// Older cores keep the session alive after account removal. Newer cores
+	// can also cancel it. In either case, the next request must fail.
+	if got, _ := socksGet(muxSocks, target); got == payload {
 		t.Error("a suspended user's open mux session must not carry new requests")
 	}
 	time.Sleep(1500 * time.Millisecond)
@@ -607,6 +615,49 @@ func startPayloadServer(t *testing.T, n int) string {
 	return ln.Addr().String()
 }
 
+// countVLESSConnections forwards the test client's TCP connections to the
+// VLESS inbound. Keep accepting reconnects throughout the suspension check.
+func countVLESSConnections(t *testing.T, server map[string]any) (map[string]any, *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var connections atomic.Int32
+	var inbounds []any
+	for _, entry := range server["inbounds"].([]any) {
+		in := entry.(map[string]any)
+		if in["tag"] == "VLESS" {
+			addr := fmt.Sprint("127.0.0.1:", in["port"])
+			go func() {
+				for {
+					client, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					connections.Add(1)
+					upstream, err := net.DialTimeout("tcp", addr, 5*time.Second)
+					if err != nil {
+						_ = client.Close()
+						continue
+					}
+					go forwardTCP(client, upstream)
+					go forwardTCP(upstream, client)
+				}
+			}()
+			in = map[string]any{"tag": "VLESS", "port": ln.Addr().(*net.TCPAddr).Port}
+		}
+		inbounds = append(inbounds, in)
+	}
+	return map[string]any{"inbounds": inbounds}, &connections
+}
+
+func forwardTCP(dst, src net.Conn) {
+	defer dst.Close()
+	_, _ = io.Copy(dst, src)
+}
+
 // startClientXray runs xray as a client with two SOCKS inbounds: one via
 // Hysteria 2 as hyUser (pinning the node's self-signed cert), one via VLESS
 // as vlUser. It returns the two SOCKS addresses.
@@ -634,10 +685,12 @@ func startClientXray(t *testing.T, bin string, server map[string]any, hyUser, vl
 				"streamSettings": map[string]any{"network": "hysteria", "security": "tls",
 					"hysteriaSettings": map[string]any{"version": 2, "auth": hyUser.hy},
 					"tlsSettings":      map[string]any{"serverName": "node.test", "alpn": []any{"h3"}, "pinnedPeerCertSha256": hyCert.SHA256}}},
-			map[string]any{"tag": "vl", "protocol": "vless", "settings": map[string]any{"vnext": []any{map[string]any{
-				"address": "127.0.0.1", "port": port("VLESS"), "users": []any{map[string]any{"id": vlUser.vless, "encryption": "none"}}}}},
-				// One long-lived connection carrying every request, like a
-				// real client's mux or XHTTP session.
+			// Xray 26.11.9 reads mux and 26.12.22 reads settings.multiplex.
+			// Both clients should reuse the same authenticated VLESS connection.
+			map[string]any{"tag": "vl", "protocol": "vless", "settings": map[string]any{
+				"vnext": []any{map[string]any{"address": "127.0.0.1", "port": port("VLESS"),
+					"users": []any{map[string]any{"id": vlUser.vless, "encryption": "none"}}}},
+				"multiplex": map[string]any{"maxInnerConns": 8}},
 				"mux": map[string]any{"enabled": true, "concurrency": 8}},
 		},
 		"routing": map[string]any{"rules": []any{

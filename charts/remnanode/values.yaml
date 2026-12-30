@@ -155,6 +155,9 @@ node:
 
   # Cloud-Native proxy and instance options
   disableInstanceLock: true
+  # Ask the Xray child process to disable transparent huge pages for its Go heap.
+  # Requires a Go node image with XRAY_DISABLE_THP support.
+  disableXrayTHP: false
   trustedProxies: '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
 
   # Healthcheck probes

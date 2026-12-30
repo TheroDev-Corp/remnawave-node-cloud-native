@@ -40,6 +40,7 @@ type Process struct {
 	logPath       string
 	log           *slog.Logger
 	ratelimitFile string
+	disableTHP    bool
 
 	mu     sync.Mutex
 	cmd    *exec.Cmd
@@ -68,6 +69,45 @@ func (p *Process) SetRatelimitFile(path string) {
 	p.mu.Unlock()
 }
 
+// SetDisableTHP requests GODEBUG=disablethp=1 for subsequent Xray launches.
+func (p *Process) SetDisableTHP(disable bool) {
+	p.mu.Lock()
+	p.disableTHP = disable
+	p.mu.Unlock()
+}
+
+// runEnv preserves inherited settings unless the supervisor overrides them.
+func runEnv(env []string, rlFile string, disableTHP bool) []string {
+	if rlFile == "" && !disableTHP {
+		return env
+	}
+	out := make([]string, 0, len(env)+2)
+	var debug []string
+	for _, kv := range env {
+		key, value, _ := strings.Cut(kv, "=")
+		switch {
+		case rlFile != "" && (key == "XRAY_RATELIMIT_FILE" || key == "XRAY_RATELIMIT_FILE_V2"):
+			continue
+		case disableTHP && key == "GODEBUG":
+			for setting := range strings.SplitSeq(value, ",") {
+				name, _, _ := strings.Cut(setting, "=")
+				if setting != "" && strings.TrimSpace(name) != "disablethp" {
+					debug = append(debug, setting)
+				}
+			}
+		default:
+			out = append(out, kv)
+		}
+	}
+	if rlFile != "" {
+		out = append(out, "XRAY_RATELIMIT_FILE_V2="+rlFile)
+	}
+	if disableTHP {
+		out = append(out, "GODEBUG="+strings.Join(append(debug, "disablethp=1"), ","))
+	}
+	return out
+}
+
 // Start launches xray with the given JSON config on stdin (nothing is
 // written to disk, like the TS node's config-over-socket). A running xray is
 // stopped first.
@@ -77,20 +117,10 @@ func (p *Process) Start(config []byte) error {
 	}
 	cmd := exec.Command(p.bin, "run", "-config", "stdin:", "-format", "json")
 	cmd.Stdin = bytes.NewReader(config)
-	env := os.Environ()
 	p.mu.Lock()
-	rlFile := p.ratelimitFile
+	rlFile, disableTHP := p.ratelimitFile, p.disableTHP
 	p.mu.Unlock()
-	if rlFile != "" {
-		filtered := make([]string, 0, len(env)+1)
-		for _, kv := range env {
-			if !strings.HasPrefix(kv, "XRAY_RATELIMIT_FILE=") && !strings.HasPrefix(kv, "XRAY_RATELIMIT_FILE_V2=") {
-				filtered = append(filtered, kv)
-			}
-		}
-		env = append(filtered, "XRAY_RATELIMIT_FILE_V2="+rlFile)
-	}
-	cmd.Env = env
+	cmd.Env = runEnv(os.Environ(), rlFile, disableTHP)
 	cmd.SysProcAttr = sysProcAttr()
 	out, err := cmd.StdoutPipe()
 	if err != nil {

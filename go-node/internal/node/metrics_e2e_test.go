@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +80,10 @@ func TestMetricsEndToEnd(t *testing.T) {
 	}
 
 	m := scrape()
+	const childRSS = `remnanode_process_memory_rss_bytes{process="xray"}`
+	if _, ok := m[childRSS]; ok {
+		t.Error("unexpected Xray memory before launch")
+	}
 	if m["remnanode_xray_up"] != 0 || m["remnanode_xray_starts_total"] != 0 || m["remnanode_ha_leader"] != 1 {
 		t.Fatalf("before start: up=%v starts=%v leader=%v", m["remnanode_xray_up"], m["remnanode_xray_starts_total"], m["remnanode_ha_leader"])
 	}
@@ -114,6 +119,16 @@ func TestMetricsEndToEnd(t *testing.T) {
 	m = scrape()
 	if m["remnanode_xray_up"] != 1 || m["remnanode_xray_process_up"] != 1 || m["remnanode_xray_online"] != 1 || m["remnanode_xray_starts_total"] != 1 {
 		t.Fatalf("after start: %v", m)
+	}
+	if runtime.GOOS == "linux" {
+		if _, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", proc.Status().PID)); err == nil && m[childRSS] <= 0 {
+			t.Error("running Xray should expose positive RSS")
+		}
+	}
+	for _, key := range []string{"remnanode_xray_memory_alloc_bytes", "remnanode_xray_memory_sys_bytes", "remnanode_xray_gc_total"} {
+		if _, ok := m[key]; !ok {
+			t.Errorf("missing Xray runtime metric %s", key)
+		}
 	}
 	for _, tag := range managedTags {
 		if m[`remnanode_inbound_users{tag="`+tag+`"}`] != 2 {
@@ -234,6 +249,9 @@ func TestMetricsEndToEnd(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	m = scrape()
+	if _, ok := m[childRSS]; ok {
+		t.Error("stale Xray memory after SIGKILL")
+	}
 	if m["remnanode_xray_up"] != 0 || m["remnanode_xray_process_up"] != 0 || m["remnanode_xray_crashes_total"] != 1 {
 		t.Errorf("after SIGKILL: up=%v process=%v crashes=%v", m["remnanode_xray_up"], m["remnanode_xray_process_up"], m["remnanode_xray_crashes_total"])
 	}

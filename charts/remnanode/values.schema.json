@@ -248,6 +248,7 @@
         },
         "hostNetwork": { "type": "boolean" },
         "disableInstanceLock": { "type": "boolean" },
+        "disableXrayTHP": { "type": "boolean" },
         "trustedProxies": { "type": "string" },
         "probes": {
           "type": "object",

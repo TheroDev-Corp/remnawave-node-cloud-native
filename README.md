@@ -2,7 +2,7 @@
 
 > Высокодоступный (Active-Passive / Hot-Standby) форк официального узла [Remnawave Node](https://github.com/remnawave/node), полностью переписанный на **Go**, оптимизированный для работы в Kubernetes без `hostNetwork`, работающий под непривилегированным пользователем `nobody` (`65534:65534`) на минимальном образе `scratch`.
 
-[![Version](https://img.shields.io/badge/version-v3.5.4--HA-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-v3.6.0--HA-blue.svg)](package.json)
 [![Runtime](https://img.shields.io/badge/runtime-Go_1.27_/_scratch-00ADD8.svg)](go-node)
 [![Security](https://img.shields.io/badge/security-nobody_(65534)-green.svg)](go-node/Dockerfile)
 [![Prometheus](https://img.shields.io/badge/metrics-prometheus_ready-E6522C.svg)](#7-встроенные-метрики-prometheus-metrics_port)
@@ -23,10 +23,10 @@
 
 ### Миграция на Go (начиная с релиза v3.5.0-HA)
 
-Для решения архитектурных проблем форк был изначально доработан на TypeScript/NestJS, а затем **полностью переписан на чистом Go** ([`go-node/`](go-node/)) как 100% drop-in замена:
-- Все релизные образы, начиная с версии **`v3.5.0-HA`** (включая текущую `v3.5.4-HA`), собираются исключительно из директории [`go-node/`](go-node/).
+Сначала форк доработали на TypeScript/NestJS, затем **переписали на Go** ([`go-node/`](go-node/)) с сохранением API панели Remnawave.
+- Все релизные образы, начиная с версии **`v3.5.0-HA`** (включая текущую `v3.6.0-HA`), собираются исключительно из директории [`go-node/`](go-node/).
 - Исходный код узла на TypeScript в [`src/`](src/) сохранён в репозитории как замороженная эталонная реализация (reference implementation) для сверки протоколов и кросс-проверок контрактов.
-- Стоковая панель управления Remnawave работает с Go-узлом без малейших изменений (пройдены тесты паритета по 54 контрольным сценариям и всем маршрутам API).
+- Штатная панель Remnawave работает с Go-узлом без изменений. [Контейнерный тест](go-node/README.md#container-parity-milestone-3) проверяет совместимость API, конфигурации Xray и учёта трафика.
 
 ---
 
@@ -171,6 +171,8 @@ flowchart TD
   - `remnanode_info`, `remnanode_ha_leader`, `remnanode_ha_draining` — статус реплики и версия;
   - `remnanode_xray_up`, `remnanode_xray_starts_total`, `remnanode_xray_crashes_total`, `remnanode_xray_uptime_seconds`;
   - `remnanode_xray_memory_alloc_bytes`, `remnanode_xray_memory_sys_bytes`, `remnanode_xray_goroutines`;
+  - `remnanode_process_memory_*` — RSS, его составляющие, swap и анонимные THP отдельно для узла и Xray.
+  - `remnanode_cgroup_memory_*` — потребление и лимит памяти cgroup v2, оценка рабочего набора и события `max`, `oom`, `oom_kill`. [Определения и примеры PromQL](go-node/README.md#linux-memory).
   - `remnanode_inbound_users`, `remnanode_xray_online_users` (пользователи с активным подключением);
   - `remnanode_xray_inbound_traffic_bytes_total`, `remnanode_xray_outbound_traffic_bytes_total` (с лейблами inbounds/outbounds);
   - `remnanode_xray_user_traffic_bytes_total` (общая сумма пользовательского трафика без раздувания cardinality);
@@ -190,6 +192,7 @@ flowchart TD
 | `K8S_LEASE_NAME` | `remnanode-leader` | Имя K8s Lease ресурса для координации реплик |
 | `PEER_HEADLESS_SERVICE` | *Не задан* | FQDN Headless-сервиса кластера для поиска пиров (например, `remnanode-headless.remnanode.svc.cluster.local`) |
 | `DISABLE_INSTANCE_LOCK` | `false` | Отключение монопольного UNIX-сокета (обязательно `true` в Kubernetes) |
+| `XRAY_DISABLE_THP` | `false` | Запрашивает отключение Transparent Huge Pages (THP) для кучи Go в дочернем процессе Xray |
 | `TRUSTED_PROXIES` | `10.0.0.0/8,...` | Список доверенных подсетей кластера и прокси для извлечения реального IP |
 | `SNI_VERIFICATION` | `false` | Строгая проверка соответствия SNI входящих mTLS соединений |
 | `XRAY_LOCATION_ASSET` | `/usr/local/share/xray` | Директория для файлов `geoip.dat`, `geosite.dat` и ассетов панели |
@@ -221,7 +224,7 @@ replicaCount: 2
 node:
   image:
     repository: ghcr.io/therodev-corp/remnawave-node-cloud-native
-    tag: 3.5.4-HA
+    tag: 3.6.0-HA
     pullPolicy: Always
   apiPort: 2222
   healthPort: 3000
@@ -277,6 +280,14 @@ inbounds:
 geodata:
   enabled: false
 ```
+
+#### Опциональное отключение THP для Xray
+
+Начиная с релиза `3.6.0-HA`, узел поддерживает `XRAY_DISABLE_THP` для встроенного Xray-core `26.12.22`.
+
+При `node.disableXrayTHP: true` чарт передаёт `XRAY_DISABLE_THP="true"` только контейнеру `remnanode`. При запуске Xray узел добавляет `disablethp=1` в `GODEBUG` дочернего процесса. Это запрос на отключение THP только для кучи Go в Xray. Настройки хоста, `GODEBUG` родительского процесса, остальные параметры `GODEBUG` и другие переменные окружения сохраняются.
+
+По умолчанию `node.disableXrayTHP` выключен. Если ключ пропущен или равен `false`, чарт не добавляет переменную. Эффект зависит от ядра и нагрузки. Сравните память и загрузку CPU при одинаковом трафике.
 
 ### 3. Установка или обновление чарта
 
@@ -335,11 +346,13 @@ go test ./...
 # Тестирование с реальным бинарником xray-core
 XRAY_BINARY=/usr/local/bin/xray go test ./internal/node/ ./internal/xray/
 
-# Проверка полного паритета ответов с опубликованным образом TS (54 сценария)
+# Сравнение опубликованных образов TS и Go
 PARITY_TS_IMAGE=ghcr.io/therodev-corp/remnawave-node-cloud-native:3.4.5-HA \
-PARITY_GO_IMAGE=remnawave-node-go:latest \
-  go test -v -run TestParity ./internal/parity/
+PARITY_GO_IMAGE=ghcr.io/therodev-corp/remnawave-node-cloud-native:3.6.0-HA \
+  go test -count=1 -v -run TestParity ./internal/parity/
 ```
+
+`TestParity` прошёл на TS `3.4.5-HA` и Go `3.6.0-HA` без расхождений. В ответах `healthcheck` и `xray/start` тест допускает разные номера версий узла и Xray. Он по-прежнему проверяет наличие и тип этих полей и отличает заполненную строку от пустой или `null`.
 
 ---
 

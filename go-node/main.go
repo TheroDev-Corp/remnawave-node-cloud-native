@@ -55,6 +55,7 @@ func main() {
 	defer stop()
 
 	proc := xray.NewProcess(cfg.XrayBinary, "/var/log/xray/current", log)
+	proc.SetDisableTHP(cfg.DisableXrayTHP)
 	if cfg.CPUThrottleEnabled {
 		proc.SetRatelimitFile(cfg.CPUThrottleControlFile)
 	}

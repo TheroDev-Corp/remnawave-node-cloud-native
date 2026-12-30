@@ -2,7 +2,7 @@
 
 A drop-in replacement for the TS node in this repository. It exposes the same API on `NODE_PORT`, reads the same `SECRET_KEY` and env vars, and runs xray-core as a supervised child process. The stock panel shouldn't be able to tell it apart. The TS node in `../src` is untouched.
 
-**Status: all 5 milestones done.** All 25 contract routes are implemented. The 20 the panel calls are tested end to end against a real xray, a side-by-side run against the published TS image (`3.4.5-HA`) shows 0 differences the panel could observe, and the Helm chart runs the Go node with HA in a kind cluster through failover and rolling updates without dropping a user's traffic.
+**Status: all 5 milestones done.** All 25 contract routes are implemented. The 20 the panel calls are tested end to end against a real xray. The published TS and Go images passed the [container parity checks](#container-parity-milestone-3). The Helm chart runs the Go node with HA in a kind cluster through failover and rolling updates without dropping a user's traffic.
 
 | Milestone | Scope | State |
 |---|---|---|
@@ -43,7 +43,7 @@ testdata/node           fixture.mjs: runs the TS node's own code/packages for cr
 
 ```bash
 go test ./...                              # unit + TLS end-to-end
-XRAY_BINARY=/path/to/xray go test ./...    # + supervisor tests against a real xray v26.11.9 (the pinned version)
+XRAY_BINARY=/path/to/xray go test ./...    # + supervisor tests against a real xray v26.12.22 (the pinned version)
 ```
 
 The cross-checks run when `node` is installed and `npm ci` has been run in the repo root:
@@ -63,7 +63,7 @@ The cross-checks run when `node` is installed and `npm ci` has been run in the r
 
 ## Container parity (milestone 3)
 
-`internal/parity` starts the TS image and the Go image side by side on one Docker network with the same `SECRET_KEY`, plays the panel against both with identical requests, and diffs everything the panel can observe:
+`internal/parity` starts the TS and Go images on one Docker network with the same `SECRET_KEY`. It sends identical panel requests to both nodes and compares the following results.
 
 - status codes, header names and values (helmet, ETag, `Vary`, `Content-Encoding`), and bodies (volatile values such as timestamps, host stats and counters are compared by JSON type only);
 - the generated xray config, read from each node's `/internal/get-config` over its abstract socket, after start, after incremental user changes, and with the torrent blocker on;
@@ -72,13 +72,18 @@ The cross-checks run when `node` is installed and `npm ci` has been run in the r
 - error paths: bad JWT and unknown route (socket dropped), nine kinds of invalid bodies (identical zod issues), xray refusing a config, xray down, geocheck failing.
 
 ```bash
-# images: the published TS image and a Go image (see Dockerfile)
 PARITY_TS_IMAGE=ghcr.io/therodev-corp/remnawave-node-cloud-native:3.4.5-HA \
-PARITY_GO_IMAGE=remnawave-node-go:amd64 PARITY_REPORT=parity.md \
-  go test -v -run TestParity ./internal/parity/
+PARITY_GO_IMAGE=ghcr.io/therodev-corp/remnawave-node-cloud-native:3.6.0-HA PARITY_REPORT=parity.md \
+  go test -count=1 -v -run TestParity ./internal/parity/
 ```
 
-Latest run (both amd64, colima with Rosetta): **54 steps, 0 diffs.** On Apple Silicon use a colima VM with `--vm-type vz --vz-rosetta`: under qemu user-mode emulation xray (Go) crashes at random in the runtime, on both nodes alike.
+The published linux/amd64 images passed with **0 differences**. TS `3.4.5-HA` ran Xray `26.10.21` and Go `3.6.0-HA` ran Xray `26.12.22`.
+
+The two builds can report different version strings. For `/node/xray/healthcheck`, the test allows different values in `response.nodeVersion` and `response.xrayVersion`. For `/node/xray/start`, it allows them in `response.nodeInformation.version` and `response.version`. Only nonblank strings receive this treatment. A missing key, a different JSON type, `null` or a blank string still differs from a populated string. The raw report retains the original values.
+
+The local Docker setup used an internal network with loopback forwarding. The client runs as UID 65534 and needs read access to `/tmp/client.json`. The test setup preserved mode `0600` and copied the file with owner `65534:65534` because plain `docker cp` created a root-owned file.
+
+On Apple Silicon use a colima VM with `--vm-type vz --vz-rosetta`: under qemu user-mode emulation xray (Go) crashes at random in the runtime, on both nodes alike.
 
 What the harness found and the Go node now does like the TS node:
 - **Validation errors** are zod v4 issues (`invalid_type`, `invalid_value`, `invalid_format`, `too_small`, `invalid_union` with the discriminator note, …) in zod's order and wording, and **unknown keys are stripped, not rejected**, like plain `z.object`. A newer panel adding a field would otherwise have got 400s from the Go node. `TestZodParity` checks 36 bodies against the TS contract's real zod schemas.
@@ -128,7 +133,7 @@ KIND_CONTEXT=kind-rwnode KIND_IMAGE=remnawave-node-go:dev go test -v -timeout 30
 
 ## Image and resources (milestone 5)
 
-`Dockerfile` builds a static Go binary (`CGO_ENABLED=0`) and copies it onto `scratch` with xray-core v26.11.9 built with the REMNA-1 patch (`/usr/local/bin/xray`, `rw-core` symlink, geoip/geosite), geocheck 0.3.0, `asn-prefixes.lmdb`, and CA certificates. Downloads are checksum-verified like in `docker/Dockerfile`. No shell, no s6, no Node.js.
+`Dockerfile` builds a static Go binary (`CGO_ENABLED=0`) and copies it onto `scratch` with xray-core v26.12.22 (`/usr/local/bin/xray`, `rw-core` symlink, geoip/geosite), geocheck 0.3.0, `asn-prefixes.lmdb`, and CA certificates. The Xray build includes the REMNA-1 rate limiter and `patches/xray-outbound-compat.patch` to preserve support for nested `vnext` and `servers` outbound settings. Downloads are checksum-verified like in `docker/Dockerfile`. No shell, no s6, no Node.js.
 
 ```bash
 docker buildx build -t remnawave-node-go go-node
@@ -238,6 +243,64 @@ How it stays out of the panel's way:
 
 `internal/node/metrics_e2e_test.go` checks all of this against a real xray: burstObservatory with two live relays and a dead one behind leastLoad and leastPing balancers, real downloads with panel resets between scrapes, online users (the client leaves from the host's LAN address), and an xray SIGKILL. Every scrape is parsed by a strict reader of the text format.
 
+### Linux memory
+
+Each scrape reads the node and its supervised Xray child independently of gRPC, using the container's existing procfs and cgroup v2 mounts. This works on `scratch` as a non-root user. No memory collection runs with `METRICS_PORT` unset. Unreadable or missing fields are omitted, including derived values that need them. Process samples for Xray disappear when it exits or changes during collection. PIDs and cgroup paths never appear in labels.
+
+All memory sizes are gauges in bytes. Process gauges use `process="node"` or `process="xray"`. Linux reports the source fields in KiB.
+
+| Metric | Source and meaning |
+|---|---|
+| `remnanode_process_memory_rss_bytes` | `/proc/<pid>/status` field `VmRSS`, approximate resident set size |
+| `remnanode_process_memory_rss_anon_bytes`, `_rss_file_bytes`, `_rss_shmem_bytes` | `RssAnon`, `RssFile`, `RssShmem` split RSS into anonymous, file-backed and shared memory |
+| `remnanode_process_memory_swap_bytes` | `VmSwap`, private anonymous memory in swap |
+| `remnanode_process_memory_anon_thp_bytes` | `AnonHugePages` from `smaps_rollup` when readable |
+
+The node resolves its own cgroup from `/proc/self/cgroup` and `/proc/self/mountinfo`. Cgroup values include descendants and may include other processes. Shared pages can count towards both processes' RSS. Cgroup usage also includes cache and kernel memory. These totals need not match.
+
+| Metric | Source and meaning |
+|---|---|
+| `remnanode_cgroup_memory_current_bytes`, `_max_bytes` | `memory.current` and this group's `memory.max` (`+Inf` for `max`). Ancestors can impose tighter limits. |
+| `remnanode_cgroup_memory_working_set_bytes` | Estimate `max(0, memory.current - inactive_file)` |
+| `remnanode_cgroup_memory_anon_bytes`, `_file_bytes`, `_kernel_bytes`, `_sock_bytes` | `memory.stat` anonymous memory, file cache, kernel memory and socket buffers |
+| `remnanode_cgroup_memory_anon_thp_bytes`, `_shmem_bytes` | `memory.stat` anonymous transparent huge pages and shared memory. These fields overlap other totals. |
+| `remnanode_cgroup_memory_active_anon_bytes`, `_inactive_anon_bytes`, `_inactive_file_bytes` | Corresponding `memory.stat` LRU counters in bytes |
+| `remnanode_cgroup_memory_anon_lru_gap_bytes` | Signed `active_anon + inactive_anon - anon`. Shared memory, partially mapped huge pages and accounting timing can affect this difference. It cannot quantify THP fragmentation. |
+| `remnanode_cgroup_memory_events_total{event="max"}` | Cumulative `memory.events` counter for attempts to exceed the limit. Reclaim can succeed without an OOM. |
+| `remnanode_cgroup_memory_events_total{event="oom"}`, `{event="oom_kill"}` | Separate counters for OOM conditions and processes killed by an OOM killer. The counters follow the cgroup lifetime. |
+
+Compare these PromQL queries for the same scrape target and time window. Use `remnanode_ha_leader` to identify role changes. The existing Xray runtime metrics report allocated heap objects (`Alloc`), memory obtained from the OS (`Sys`) and completed GC cycles. A gap between RSS and Alloc alone does not establish a leak.
+
+```promql
+# Plot both processes' RSS, Xray Alloc and Sys in MiB.
+remnanode_process_memory_rss_bytes / 1024^2
+remnanode_xray_memory_alloc_bytes / 1024^2
+remnanode_xray_memory_sys_bytes / 1024^2
+
+# Xray GC cycles per second.
+rate(remnanode_xray_gc_total[5m])
+
+# Working set as a percentage of a finite, positive local limit.
+100 * remnanode_cgroup_memory_working_set_bytes
+  / ((remnanode_cgroup_memory_max_bytes > 0) and (remnanode_cgroup_memory_max_bytes < +Inf))
+
+# Inspect the signed gap alongside shmem and THP in MiB.
+remnanode_cgroup_memory_anon_lru_gap_bytes / 1024^2
+remnanode_cgroup_memory_shmem_bytes / 1024^2
+remnanode_cgroup_memory_anon_thp_bytes / 1024^2
+
+# Limit hits, OOM conditions and kills over 15 minutes, split by event.
+increase(remnanode_cgroup_memory_events_total[15m])
+```
+
+See [the local relay memory experiments](scripts/relay-memory/) for the synthetic workloads and profiling tools.
+
+## Transparent huge pages for Xray (Linux, opt-in)
+
+Set `XRAY_DISABLE_THP=true` or Helm `node.disableXrayTHP=true` to ask the bundled Go runtime to disable transparent huge pages for the Xray heap. Restart the node after changing the setting. On every `xray run` launch the supervisor replaces any inherited `disablethp` entries in `GODEBUG` with a single `disablethp=1` and preserves other options. The node's own runtime, the host THP policy and the panel's Xray JSON stay unchanged. With the default `false` or an unset variable, Xray inherits `GODEBUG` unchanged.
+
+The effect depends on the Linux kernel, THP policy and the Go version used to build the selected Xray core. A custom core may ignore this option. The local relay tests did not establish a consistent reduction in RSS. Compare working set, CPU, throughput and errors under equivalent load before enabling it broadly.
+
 ## Adaptive CPU Throttling
 
 When enabled, the controller samples CPU every second. After three high samples it sets a shared limit at 90% of the measured user traffic, then reduces it by 10% every three seconds of sustained overload. At low CPU, sustained demand raises the limit by 10% every three seconds. Five fresh samples below 80% utilization with no waiting traffic release it. The dispatcher publishes both directions and queue occupancy in `<control file>.traffic`. Managed connections use paced userspace copying even before the first limit. With the feature disabled Xray retains its normal copying path. Deploy the bundled Xray together with the Go node for connection fairness and live traffic feedback. The node enables adaptive limiting only for cores advertising the V2 control-file protocol. Selecting a legacy core clears the adaptive limit.
@@ -312,8 +375,9 @@ These are fixed in the Go node. Each one can be patched in the TS fork separatel
 7. **Replication could reorder operations.** TS fires each replication with `void fetch(…)`, so a quick `add-user` + `remove-user` can arrive reversed. Go sends through one ordered queue.
 8. **`blockDuration: 0` restored the user at once** (`setTimeout(…, 0)`), although the plugin schema documents 0 as permanent. Go blocks permanently (until a node restart or the panel re-adds the user), on standbys too. The usual value, the panel's 60-minute default, is unaffected.
 9. **A torrent-suspended user kept torrenting through their open session.** Found on dev-dedicated.
-   - TS: suspension only removes the user from the inbounds (`RemoveUser`). That stops new sessions, but a client holding a mux or XHTTP session keeps sending new requests through it without re-authenticating, so torrenting continues and the detection fires every 5 s (the webhook's deduplication window). The original Remnawave cut such sessions with nftables, which the fork removed.
-   - Go: suspension also puts `{"ruleTag": "RW_TB_SUSPENDED_USERS", "user": [<suspended ids>], "outboundTag": "RW_TB_OUTBOUND_BLOCK"}` right after the API rule, through RoutingService (no xray restart, other users untouched); restore removes it, and xray restarts rebuild it. Routing runs per request, so new requests inside an open session are dropped at once. Peer flows that were already established inside the session run until they end; xray offers no way to close them. The e2e test proves it with a mux client, and fails with the rule disabled.
+   - TS suspension removes the user from the inbounds (`RemoveUser`). On older Xray versions an authenticated mux or XHTTP session could still carry new requests. Newer versions may close existing sessions during `RemoveUser`.
+   - Go also inserts `RW_TB_SUSPENDED_USERS` immediately after the API rule through RoutingService. This sends new requests from suspended users to `RW_TB_OUTBOUND_BLOCK` even if an older core keeps the session open. Restoring the user updates the rule. Xray restarts rebuild it.
+   - [TestPanelContractEndToEnd](internal/node/e2e_test.go) verifies that two downloads share a single VLESS connection before suspension, checks the rule in live routing and the stored config, and verifies that the next download fails. The test cannot distinguish a routing rejection from a session closed by `RemoveUser`. See [multiplexing on v26.12.22](patches/README.md#multiplexing-on-v261222) for the replacement for legacy `outbound.mux`.
 
 ## Known gaps
 
