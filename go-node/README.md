@@ -2,7 +2,7 @@
 
 A drop-in replacement for the TS node in this repository. It exposes the same API on `NODE_PORT`, reads the same `SECRET_KEY` and env vars, and runs xray-core as a supervised child process. The stock panel shouldn't be able to tell it apart. The TS node in `../src` is untouched.
 
-**Status: all 5 milestones done.** All 25 contract routes are implemented. The 20 the panel calls are tested end to end against a real xray, a side-by-side run against the published TS image (`3.4.5-HA`) shows 0 differences the panel could observe, and the Helm chart runs the Go node with HA in a kind cluster through failover and rolling updates without dropping a user's traffic.
+**Status: all 5 milestones done.** All 25 contract routes are implemented. The 20 the panel calls are tested end to end against a real xray. The [container comparison](#container-parity-milestone-3) with the published TS image found differences only in the reported node and Xray versions. The Helm chart runs the Go node with HA in a kind cluster through failover and rolling updates without dropping a user's traffic.
 
 | Milestone | Scope | State |
 |---|---|---|
@@ -78,7 +78,11 @@ PARITY_GO_IMAGE=remnawave-node-go:amd64 PARITY_REPORT=parity.md \
   go test -v -run TestParity ./internal/parity/
 ```
 
-Latest run (both amd64, colima with Rosetta): **54 steps, 0 diffs.** On Apple Silicon use a colima VM with `--vm-type vz --vz-rosetta`: under qemu user-mode emulation xray (Go) crashes at random in the runtime, on both nodes alike.
+The linux/amd64 run comparing TS `3.4.5-HA` (Xray `26.10.21`) with Go `3.6.0-HA` (Xray `26.12.22`) **failed with 10 differences**. Four health checks and six `xray/start` responses differed only in node and Xray version fields. A separate control run passed with **0 differences** using a disposable TS image with the Go image's Xray binary and the node version string set to `3.6.0-HA`. Both runs used the same comparison code.
+
+The local Docker setup used an internal network with loopback forwarding. The client runs as UID 65534 and needs read access to `/tmp/client.json`. The test setup preserved mode `0600` and copied the file with owner `65534:65534` because plain `docker cp` created a root-owned file.
+
+On Apple Silicon use a colima VM with `--vm-type vz --vz-rosetta`: under qemu user-mode emulation xray (Go) crashes at random in the runtime, on both nodes alike.
 
 What the harness found and the Go node now does like the TS node:
 - **Validation errors** are zod v4 issues (`invalid_type`, `invalid_value`, `invalid_format`, `too_small`, `invalid_union` with the discriminator note, …) in zod's order and wording, and **unknown keys are stripped, not rejected**, like plain `z.object`. A newer panel adding a field would otherwise have got 400s from the Go node. `TestZodParity` checks 36 bodies against the TS contract's real zod schemas.
@@ -370,8 +374,9 @@ These are fixed in the Go node. Each one can be patched in the TS fork separatel
 7. **Replication could reorder operations.** TS fires each replication with `void fetch(…)`, so a quick `add-user` + `remove-user` can arrive reversed. Go sends through one ordered queue.
 8. **`blockDuration: 0` restored the user at once** (`setTimeout(…, 0)`), although the plugin schema documents 0 as permanent. Go blocks permanently (until a node restart or the panel re-adds the user), on standbys too. The usual value, the panel's 60-minute default, is unaffected.
 9. **A torrent-suspended user kept torrenting through their open session.** Found on dev-dedicated.
-   - TS: suspension only removes the user from the inbounds (`RemoveUser`). That stops new sessions, but a client holding a mux or XHTTP session keeps sending new requests through it without re-authenticating, so torrenting continues and the detection fires every 5 s (the webhook's deduplication window). The original Remnawave cut such sessions with nftables, which the fork removed.
-   - Go: suspension also puts `{"ruleTag": "RW_TB_SUSPENDED_USERS", "user": [<suspended ids>], "outboundTag": "RW_TB_OUTBOUND_BLOCK"}` right after the API rule, through RoutingService (no xray restart, other users untouched); restore removes it, and xray restarts rebuild it. Routing runs per request, so new requests inside an open session are dropped at once. Peer flows that were already established inside the session run until they end; xray offers no way to close them. The e2e test proves it with a mux client, and fails with the rule disabled.
+   - TS suspension removes the user from the inbounds (`RemoveUser`). On older Xray versions an authenticated mux or XHTTP session could still carry new requests. Newer versions may close existing sessions during `RemoveUser`.
+   - Go also inserts `RW_TB_SUSPENDED_USERS` immediately after the API rule through RoutingService. This sends new requests from suspended users to `RW_TB_OUTBOUND_BLOCK` even if an older core keeps the session open. Restoring the user updates the rule. Xray restarts rebuild it.
+   - [TestPanelContractEndToEnd](internal/node/e2e_test.go) verifies that two downloads share a single VLESS connection before suspension, checks the rule in live routing and the stored config, and verifies that the next download fails. The test cannot distinguish a routing rejection from a session closed by `RemoveUser`. See [multiplexing on v26.12.22](patches/README.md#multiplexing-on-v261222) for the replacement for legacy `outbound.mux`.
 
 ## Known gaps
 
