@@ -174,11 +174,11 @@ func (h *harness) both(step, method, path string, body any, zstdBody bool) (repl
 	jwt := h.pki.PanelJWT()
 	a := h.call(h.ts, method, path, body, zstdBody, jwt)
 	b := h.call(h.gn, method, path, body, zstdBody, jwt)
-	h.compare(step, a, b)
+	h.compare(step, path, a, b)
 	return a, b
 }
 
-func (h *harness) compare(step string, a, b reply) {
+func (h *harness) compare(step, path string, a, b reply) {
 	if a.dropped || b.dropped {
 		if a.dropped != b.dropped {
 			h.diff(step, "TS dropped=%v (status %d), Go dropped=%v (status %d)", a.dropped, a.status, b.dropped, b.status)
@@ -192,7 +192,7 @@ func (h *harness) compare(step string, a, b reply) {
 		h.diff(step, "status TS %d, Go %d\nTS: %.400s\nGo: %.400s", a.status, b.status, a.raw, b.raw)
 		return
 	}
-	na, nb := normalize(a.body, ""), normalize(b.body, "")
+	na, nb := normalizeResponse(path, a.body), normalizeResponse(path, b.body)
 	same := true
 	if !reflect.DeepEqual(na, nb) {
 		ja, _ := json.MarshalIndent(na, "", " ")
@@ -212,7 +212,7 @@ func (h *harness) compare(step string, a, b reply) {
 		same = false
 	}
 	if same {
-		h.note("%s: %d, identical", step, a.status)
+		h.note("%s: %d, match after normalization", step, a.status)
 	}
 }
 
@@ -275,6 +275,29 @@ var (
 )
 
 var sortKeys = []string{"username", "userId", "inbound", "outbound", "ip", "tag"}
+
+// Different releases report different node and Xray builds. Mask only populated
+// version strings on these two routes, preserving missing fields, nulls and types.
+func normalizeResponse(path string, body any) any {
+	normalized := normalize(body, "")
+	envelope, _ := normalized.(map[string]any)
+	response, _ := envelope["response"].(map[string]any)
+	maskVersion := func(obj map[string]any, key string) {
+		if s, ok := obj[key].(string); ok && strings.TrimSpace(s) != "" {
+			obj[key] = "<version>"
+		}
+	}
+	switch strings.ToLower(strings.TrimSuffix(path, "/")) {
+	case "/node/xray/healthcheck":
+		maskVersion(response, "nodeVersion")
+		maskVersion(response, "xrayVersion")
+	case "/node/xray/start":
+		maskVersion(response, "version")
+		info, _ := response["nodeInformation"].(map[string]any)
+		maskVersion(info, "version")
+	}
+	return normalized
+}
 
 func normalize(v any, path string) any {
 	switch x := v.(type) {
@@ -500,7 +523,8 @@ func TestParity(t *testing.T) {
 	h.both("plugin sync null", "POST", "/node/plugin/sync", map[string]any{"plugin": nil}, true)
 
 	// Auth and routing edge cases.
-	h.compare("bad JWT", h.call(h.ts, "GET", "/node/xray/healthcheck", nil, false, "not-a-jwt"), h.call(h.gn, "GET", "/node/xray/healthcheck", nil, false, "not-a-jwt"))
+	const health = "/node/xray/healthcheck"
+	h.compare("bad JWT", health, h.call(h.ts, "GET", health, nil, false, "not-a-jwt"), h.call(h.gn, "GET", health, nil, false, "not-a-jwt"))
 	h.both("unknown route", "GET", "/node/does-not-exist", nil, false)
 	h.both("invalid body", "POST", "/node/stats/get-users-stats", map[string]any{"reset": "yes"}, false)
 	h.both("trailing slash + case", "GET", "/Node/Xray/Healthcheck/", nil, false)

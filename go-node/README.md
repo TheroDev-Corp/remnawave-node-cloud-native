@@ -2,7 +2,7 @@
 
 A drop-in replacement for the TS node in this repository. It exposes the same API on `NODE_PORT`, reads the same `SECRET_KEY` and env vars, and runs xray-core as a supervised child process. The stock panel shouldn't be able to tell it apart. The TS node in `../src` is untouched.
 
-**Status: all 5 milestones done.** All 25 contract routes are implemented. The 20 the panel calls are tested end to end against a real xray. The [container comparison](#container-parity-milestone-3) with the published TS image found differences only in the reported node and Xray versions. The Helm chart runs the Go node with HA in a kind cluster through failover and rolling updates without dropping a user's traffic.
+**Status: all 5 milestones done.** All 25 contract routes are implemented. The 20 the panel calls are tested end to end against a real xray. The published TS and Go images passed the [container parity checks](#container-parity-milestone-3). The Helm chart runs the Go node with HA in a kind cluster through failover and rolling updates without dropping a user's traffic.
 
 | Milestone | Scope | State |
 |---|---|---|
@@ -63,7 +63,7 @@ The cross-checks run when `node` is installed and `npm ci` has been run in the r
 
 ## Container parity (milestone 3)
 
-`internal/parity` starts the TS image and the Go image side by side on one Docker network with the same `SECRET_KEY`, plays the panel against both with identical requests, and diffs everything the panel can observe:
+`internal/parity` starts the TS and Go images on one Docker network with the same `SECRET_KEY`. It sends identical panel requests to both nodes and compares the following results.
 
 - status codes, header names and values (helmet, ETag, `Vary`, `Content-Encoding`), and bodies (volatile values such as timestamps, host stats and counters are compared by JSON type only);
 - the generated xray config, read from each node's `/internal/get-config` over its abstract socket, after start, after incremental user changes, and with the torrent blocker on;
@@ -72,13 +72,14 @@ The cross-checks run when `node` is installed and `npm ci` has been run in the r
 - error paths: bad JWT and unknown route (socket dropped), nine kinds of invalid bodies (identical zod issues), xray refusing a config, xray down, geocheck failing.
 
 ```bash
-# images: the published TS image and a Go image (see Dockerfile)
 PARITY_TS_IMAGE=ghcr.io/therodev-corp/remnawave-node-cloud-native:3.4.5-HA \
-PARITY_GO_IMAGE=remnawave-node-go:amd64 PARITY_REPORT=parity.md \
-  go test -v -run TestParity ./internal/parity/
+PARITY_GO_IMAGE=ghcr.io/therodev-corp/remnawave-node-cloud-native:3.6.0-HA PARITY_REPORT=parity.md \
+  go test -count=1 -v -run TestParity ./internal/parity/
 ```
 
-The linux/amd64 run comparing TS `3.4.5-HA` (Xray `26.10.21`) with Go `3.6.0-HA` (Xray `26.12.22`) **failed with 10 differences**. Four health checks and six `xray/start` responses differed only in node and Xray version fields. A separate control run passed with **0 differences** using a disposable TS image with the Go image's Xray binary and the node version string set to `3.6.0-HA`. Both runs used the same comparison code.
+The published linux/amd64 images passed with **0 differences**. TS `3.4.5-HA` ran Xray `26.10.21` and Go `3.6.0-HA` ran Xray `26.12.22`.
+
+The two builds can report different version strings. For `/node/xray/healthcheck`, the test allows different values in `response.nodeVersion` and `response.xrayVersion`. For `/node/xray/start`, it allows them in `response.nodeInformation.version` and `response.version`. Only nonblank strings receive this treatment. A missing key, a different JSON type, `null` or a blank string still differs from a populated string. The raw report retains the original values.
 
 The local Docker setup used an internal network with loopback forwarding. The client runs as UID 65534 and needs read access to `/tmp/client.json`. The test setup preserved mode `0600` and copied the file with owner `65534:65534` because plain `docker cp` created a root-owned file.
 

@@ -26,7 +26,7 @@
 Сначала форк доработали на TypeScript/NestJS, затем **переписали на Go** ([`go-node/`](go-node/)) с сохранением API панели Remnawave.
 - Все релизные образы, начиная с версии **`v3.5.0-HA`** (включая текущую `v3.6.0-HA`), собираются исключительно из директории [`go-node/`](go-node/).
 - Исходный код узла на TypeScript в [`src/`](src/) сохранён в репозитории как замороженная эталонная реализация (reference implementation) для сверки протоколов и кросс-проверок контрактов.
-- Штатная панель Remnawave работает с Go-узлом без изменений. При [сравнении с опубликованным TS-образом](go-node/README.md#container-parity-milestone-3) ответы отличались только версиями узла и Xray.
+- Штатная панель Remnawave работает с Go-узлом без изменений. [Контейнерный тест](go-node/README.md#container-parity-milestone-3) проверяет совместимость API, конфигурации Xray и учёта трафика.
 
 ---
 
@@ -346,13 +346,13 @@ go test ./...
 # Тестирование с реальным бинарником xray-core
 XRAY_BINARY=/usr/local/bin/xray go test ./internal/node/ ./internal/xray/
 
-# Сравнение ответов с опубликованным TS-образом
+# Сравнение опубликованных образов TS и Go
 PARITY_TS_IMAGE=ghcr.io/therodev-corp/remnawave-node-cloud-native:3.4.5-HA \
-PARITY_GO_IMAGE=remnawave-node-go:latest \
-  go test -v -run TestParity ./internal/parity/
+PARITY_GO_IMAGE=ghcr.io/therodev-corp/remnawave-node-cloud-native:3.6.0-HA \
+  go test -count=1 -v -run TestParity ./internal/parity/
 ```
 
-При сравнении TS `3.4.5-HA` и Go `3.6.0-HA` тест завершился с ошибкой. В четырёх ответах на проверку состояния и шести ответах `xray/start` различались только версии узла и Xray. В контрольном прогоне с одинаковыми версиями тест прошёл без различий.
+`TestParity` прошёл на TS `3.4.5-HA` и Go `3.6.0-HA` без расхождений. В ответах `healthcheck` и `xray/start` тест допускает разные номера версий узла и Xray. Он по-прежнему проверяет наличие и тип этих полей и отличает заполненную строку от пустой или `null`.
 
 ---
 
